@@ -103,13 +103,17 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with_module(parts).map(|(l, _)| l)
+}
+
+fn lower_with_module(parts: &Parts) -> Result<(Lowered, super::bitcode::Module), ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &bad, &ask, &together, &wavewise).run_with_module() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -3576,7 +3580,7 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn run_with_module(mut self) -> Result<(Lowered, super::bitcode::Module), Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -3729,25 +3733,28 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let dxil = {
+        let (dxil, module) = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_module()
         };
-        Ok(Lowered {
-            wave_size,
-            cmp_samplers,
-            root_cbvs,
-            root_srvs,
-            root_uavs,
-            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-            half_accesses: self.half_accesses,
-            lds_meetings: self.lds_counts,
-            constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
-            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
-            dxil,
-            user_data,
-            samplers: self.samplers,
-        })
+        Ok((
+            Lowered {
+                wave_size,
+                cmp_samplers,
+                root_cbvs,
+                root_srvs,
+                root_uavs,
+                half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+                half_accesses: self.half_accesses,
+                lds_meetings: self.lds_counts,
+                constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+                slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+                dxil,
+                user_data,
+                samplers: self.samplers,
+            },
+            module,
+        ))
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -8667,6 +8674,21 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // Keep a raw buffer's `getDimensions` out of the same basic block as a
+        // subsequent indexed `rawBufferLoad` using its record count: AMD's
+        // `amdxc64.dll` null-derefs during PSO compilation when both share a block.
+        if props.0 & 0xFF == 11
+            && use_at.is_some()
+            && code
+                .checked_add(first)
+                .and_then(|r| r.checked_add(2))
+                .and_then(|r| inst.write(Reg::S(r)))
+                .is_some_and(|v| self.value_read_as_number(site, v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(next));
+            self.cur = next;
+        }
         Ok(())
     }
 
@@ -9274,11 +9296,23 @@ impl<'a> Lower<'a> {
     /// directly or through phis. A copy or a spill of them counts: what
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
+        self.values_read_as_numbers(site, inst.writes.iter().map(|w| w.1))
+    }
+
+    /// Whether `v` written by the descriptor load at `site` is read as a
+    /// number, directly or through phis.
+    fn value_read_as_number(&self, site: Site, v: Value) -> bool {
+        self.values_read_as_numbers(site, [v])
+    }
+
+    /// Whether any value in `roots` written at `site` is read as a number,
+    /// directly or through phis.
+    fn values_read_as_numbers(&self, site: Site, roots: impl IntoIterator<Item = Value>) -> bool {
         let p = self.x.p;
         let r = &self.readers;
-        // What the load writes, and every phi that merges one of those (the least set closed
+        // What `roots` name, and every phi that merges one of those (the least set closed
         // under that).
-        let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
+        let mut values: HashSet<Value> = roots.into_iter().collect();
         let mut work: Vec<Value> = values.iter().copied().collect();
         while let Some(v) = work.pop() {
             for &phi in r.phis.get(&v).into_iter().flatten() {
@@ -15337,4 +15371,151 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// A buffer's size read from its descriptor (record count taken as a number)
+/// and a load indexed by it: AMD's compiler (`amdxc64.dll`) read a null
+/// pointer compiling the two in one block.
+#[cfg(test)]
+mod dims_tests {
+    use super::super::bitcode::Module;
+    use super::{Lowered, Parts, lower_with_module};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// A buffer descriptor loaded in a branch whose record count (dword 2) the
+    /// program takes as a number, the offset it loads at; the UAV of the
+    /// result loaded before the branch.
+    const WORDS: [u32; 19] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0402,
+        0xFA00_0020, // s_load_dwordx4 s[16:19], s[4:5], 0x20 (the result's UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D88_0081, // v_cmp_gt_u32 vcc_lo, 1, v0 (lane 0)
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0xBF88_0008, // s_cbranch_execz to the end of the branch
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the buffer)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_020A, // v_mov_b32 v0, s10: the record count as a number
+        0xE030_1000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x887E_147E, // s_or_b32 exec_lo, exec_lo, s20
+        0xE070_1000,
+        0x8004_0100, // buffer_store_dword v1, v0, s[16:19], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// [`WORDS`] lowered as a wave32 compute program with a table of an SRV and
+    /// a UAV at s0.
+    fn lowered() -> (Lowered, Module) {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: [(ResourceType::Srv, 0), (ResourceType::Uav, 8)]
+                .into_iter()
+                .map(|(kind, table_offset_dwords)| UsedResource {
+                    kind,
+                    root: RootType::Table,
+                    table_offset_dwords,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                })
+                .collect(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code: WORDS.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower_with_module(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn get_dimensions_and_raw_buffer_load_are_in_separate_blocks() {
+        let (_, module) = lowered();
+        let pairs = module.dependent_call_block_pairs("dx.op.getDimensions", "dx.op.rawBufferLoad");
+        assert!(
+            !pairs.is_empty(),
+            "expected a rawBufferLoad depending on getDimensions"
+        );
+        assert!(
+            pairs.iter().all(|&(gb, lb)| gb != lb),
+            "getDimensions and a dependent rawBufferLoad share a basic block: {:?}",
+            pairs
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_buffer_size_read_as_a_number_compiles_on_the_host() {
+        use super::super::host::Host;
+        use super::super::{HostShader, validator};
+
+        let (l, _) = lowered();
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            samplers: l.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+            eprintln!("DXIL validated");
+        }
+        for (warp, target) in [(false, "hardware"), (true, "WARP")] {
+            match Host::new_with_warp(warp) {
+                Ok(host) => {
+                    host.compute_pipeline(&shader)
+                        .unwrap_or_else(|e| panic!("{target}: compute_pipeline failed: {e}"));
+                    eprintln!("{target}: compute pipeline created");
+                }
+                Err(e) => eprintln!("{target}: compute pipeline test skipped: {e}"),
+            }
+        }
+    }
 }

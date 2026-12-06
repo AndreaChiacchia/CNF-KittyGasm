@@ -485,6 +485,53 @@ impl Module {
         self.blocks[block].term
     }
 
+    #[cfg(test)]
+    pub(crate) fn dependent_call_block_pairs(
+        &self,
+        producer_substr: &str,
+        consumer_substr: &str,
+    ) -> Vec<(usize, usize)> {
+        let mut inst_block = vec![usize::MAX; self.insts.len()];
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                inst_block[i as usize] = b;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        users[src as usize].push(i);
+                    }
+                });
+            }
+        }
+        let mut pairs = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in &blk.body {
+                let Op::Call(f, _) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !self.funcs[*f as usize].name.contains(producer_substr) {
+                    continue;
+                }
+                let mut seen = std::collections::HashSet::from([i]);
+                let mut work = vec![i];
+                while let Some(cur) = work.pop() {
+                    for &u in &users[cur as usize] {
+                        if !seen.insert(u) {
+                            continue;
+                        }
+                        if let Op::Call(cf, _) = &self.insts[u as usize].op
+                            && self.funcs[*cf as usize].name.contains(consumer_substr)
+                        {
+                            pairs.push((b, inst_block[u as usize]));
+                        }
+                        work.push(u);
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)

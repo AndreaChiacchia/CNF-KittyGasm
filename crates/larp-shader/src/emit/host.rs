@@ -201,7 +201,10 @@ fn an_explicit_adapter_matches_an_index_or_name() {
 impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        Self::new_with_warp(std::env::var("LARP_WARP").is_ok_and(|v| v == "1"))
+    }
+
+    pub(crate) fn new_with_warp(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
