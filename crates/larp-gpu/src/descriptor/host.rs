@@ -3164,7 +3164,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless && stores(own, unordered);
     }
-    if view != own && casts.contains(&view) {
+    // (Unordered access only in a cast format of the texture's own family:
+    // the castable sRGB copies' `_UINT`/`_SINT`, `LARP_CASTABLE_FORMATS`.
+    // The pair table's casts, of other families, are for reads.)
+    if view != own && casts.contains(&view) && (!unordered || family(view) == family(own)) {
         return stores(view, unordered);
     }
     // A view of a target whose format the host refuses, in the title's
@@ -3399,6 +3402,16 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // A view with no description of a typed copy in another
+                // format than the title's (the castable sRGB copies,
+                // `LARP_CASTABLE_FORMATS`): in the title's format, which is
+                // the one it reads (sRGB), not the copy's (linear).
+                if desc.is_none()
+                    && let Some(own) = crate::resource::view_format(resource)
+                    && copy.casts().contains(&own)
+                {
+                    desc = whole_srv_desc(texture, own);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
@@ -3939,6 +3952,59 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// A shader view of all of `texture` in `format`, as the title's view with
+/// no description reads it: every mip and slice, of the texture's
+/// dimension (a cube's six slices are read as an array).
+fn whole_srv_desc(texture: &ID3D12Resource, format: u32) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let slices = u32::from(d.DepthOrArraySize);
+    let all = u32::MAX;
+    let (dimension, anonymous) = match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: all, ArraySize: slices, ..Default::default() },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: all, ..Default::default() } },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if d.SampleDesc.Count > 1 && slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: slices },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if d.SampleDesc.Count > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DMS: D3D12_TEX2DMS_SRV::default() },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: all, ArraySize: slices, ..Default::default() },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: all, ..Default::default() } },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: all, ..Default::default() } },
+        ),
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(format as i32),
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    })
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.
