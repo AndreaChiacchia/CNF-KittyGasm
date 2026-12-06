@@ -5683,14 +5683,16 @@ mod tests {
         assert_eq!(r1.owners.load(Ordering::Acquire), 1);
 
         // Allocate second range, return both, and verify coalescing back to 1024 bytes.
-        let r2 = pool.take(256, 4, false).unwrap();
+        let mut r2 = pool.take(256, 4, false).unwrap();
         assert_eq!(r2.at, 256);
-        pool.give(&r1);
-        pool.give(&r2);
+        // amd-test's Pool::give takes the range by &mut (it quarantines the span).
+        let mut r1 = Arc::try_unwrap(r1).ok().expect("one handle");
+        pool.give(&mut r1);
+        pool.give(&mut r2);
         assert_eq!(pool.used, 0);
-        let full = pool.take(1024, 16, false).unwrap();
+        let mut full = pool.take(1024, 16, false).unwrap();
         assert_eq!(full.at, 0);
-        pool.give(&full);
+        pool.give(&mut full);
         // Prevent Range::Drop from locking global POOL (which is None in unit tests).
         std::mem::forget(r1);
         std::mem::forget(r2);

@@ -671,7 +671,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut list.uploads);
         let uploads = (!uploads.is_empty()).then(|| std::sync::Arc::new(uploads));
         let spare = spare_state();
         let state = std::mem::replace(&mut list.state, spare);
@@ -766,7 +766,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut list.uploads);
         let uploads = (!uploads.is_empty()).then(|| std::sync::Arc::new(uploads));
         let spare = spare_state();
         let state = std::mem::replace(&mut list.state, spare);
