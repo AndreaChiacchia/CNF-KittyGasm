@@ -50,6 +50,15 @@ Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 2. Edit any key or sensitivity value and restart the game.
 
 To give one action several keys, list them with commas: `jump = SPACE, Mouse4`. This works for every button action; `move_up` / `move_down` / `move_left` / `move_right`, `aim_key`, `shoot_key`, `handbrake` and `right_stick_mouse` take a single key (the first one listed).
+#### Direct 1:1 Mouse Camera (Optional)
+To use the direct 1:1 Raw Input camera on supported build `1.0.2.1`, set these options in `Larp\bin\launch.ps1`:
+
+```powershell
+$env:LARP_MOUSE_CAMERA = 'direct'
+$env:LARP_MOUSE_CAMERA_SENS = '0.0015'
+```
+
+`LARP_MOUSE_CAMERA` requires mouse/keyboard input and is disabled by `LARP_CONTROLS=pad`. Tune direct-camera sensitivity with `LARP_MOUSE_CAMERA_SENS`; the standard right-stick path uses `LARP_MOUSE_SENS` instead. See the [environment variables reference](environment-variables.md) for accepted values and defaults. These settings change camera response only, not windowed cursor confinement or mouse capture.
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
