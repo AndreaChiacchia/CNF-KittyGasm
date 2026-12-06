@@ -13176,8 +13176,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+    /// Rolling recent frame intervals in microseconds for the title bar's 1% low FPS.
+    recent_us: std::collections::VecDeque<u32>,
     plots: Plots,
 }
 
@@ -13193,9 +13193,13 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            caption: None,
+            recent_us: std::collections::VecDeque::with_capacity(300),
             plots: Plots::new(),
         }
+    }
+
+    fn one_percent_low_fps(&self) -> Option<f64> {
+        one_percent_low_from_us(self.recent_us.iter().copied())
     }
 
     /// The line of the times between the title's presents since the last
@@ -13235,7 +13239,12 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            if self.recent_us.len() >= 300 {
+                self.recent_us.pop_front();
+            }
+            self.recent_us.push_back(us);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13548,35 +13557,184 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            let mut title: Vec<u16> = "CNF-KittyGasm".encode_utf16().collect();
-            title.push(0);
-            self.caption = Some(title);
-        }
-        let Some(text) = self.caption.clone() else { return };
-        let _ = (fps, ms, draws);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+        let low1 = self.one_percent_low_fps();
+        let _ = (ms, draws);
+        // Setting the text and reading AMD GPU temps run on a background
+        // thread of ours so presenting never waits; it takes the newest
+        // metrics once free.
+        static PENDING: Mutex<Option<(usize, f64, Option<f64>)>> = Mutex::new(None);
         static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, fps, low1));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    let mut adl = AdlTemps::open();
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
+                            Some((hwnd, fps, low1)) => {
+                                let temps = adl.as_mut().and_then(AdlTemps::read);
+                                let title = format_window_caption(fps, low1, temps);
+                                let mut wide: Vec<u16> = title.encode_utf16().collect();
+                                wide.push(0);
+                                // SAFETY: a window handle and a NUL-terminated UTF-16 string.
+                                unsafe {
+                                    let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(wide.as_ptr()));
+                                }
+                            }
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
                     }
                 });
         });
+    }
+}
+
+/// Computes 1% low FPS from a sequence of frame times in microseconds
+/// (average of the slowest 1% of frames, matching standard overlay conventions).
+fn one_percent_low_from_us(samples: impl IntoIterator<Item = u32>) -> Option<f64> {
+    let mut times: Vec<u32> = samples.into_iter().filter(|&us| us > 0).collect();
+    if times.len() < 4 {
+        return None;
+    }
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    let k = (times.len() / 100).max(1);
+    let mean_us = times[..k].iter().map(|&u| f64::from(u)).sum::<f64>() / (k as f64);
+    (mean_us > 0.0).then_some(1_000_000.0 / mean_us)
+}
+
+fn format_window_caption(fps: f64, low1: Option<f64>, temps: Option<(Option<i32>, Option<i32>)>) -> String {
+    let mut parts = Vec::with_capacity(4);
+    parts.push(format!("{fps:.0} fps"));
+    if let Some(l1) = low1 {
+        parts.push(format!("1% {l1:.0}"));
+    }
+    if let Some((edge, hotspot)) = temps {
+        if let Some(t) = edge {
+            parts.push(format!("GPU {t}°C"));
+        }
+        if let Some(h) = hotspot {
+            parts.push(format!("Hotspot {h}°C"));
+        }
+    }
+    format!("CNF-KittyGasm ({})", parts.join(" | "))
+}
+
+/// Optional AMD ADL2 GPU temperature reader (`atiadlxx.dll`) for the window title bar.
+/// Dynamically loaded so non-AMD systems simply omit the temperature fields.
+struct AdlTemps {
+    ctx: *mut std::ffi::c_void,
+    adapter: i32,
+    query_pm_log: unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut AdlPmLogOutput) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlSingleSensor {
+    supported: i32,
+    value: i32,
+}
+
+#[repr(C)]
+struct AdlPmLogOutput {
+    size: i32,
+    sensors: [AdlSingleSensor; 256],
+}
+
+unsafe extern "C" fn adl_malloc(size: i32) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc};
+    // SAFETY: allocates from the process heap with a positive size.
+    unsafe { HeapAlloc(GetProcessHeap(), 0, size.max(1) as usize) }
+}
+
+impl AdlTemps {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        // SAFETY: dynamically loads AMD's user-mode telemetry library if installed.
+        unsafe {
+            let dll = LoadLibraryW(windows_sys::core::w!("atiadlxx.dll"));
+            if dll.is_null() {
+                return None;
+            }
+            type CreateFn = unsafe extern "C" fn(
+                unsafe extern "C" fn(i32) -> *mut std::ffi::c_void,
+                i32,
+                *mut *mut std::ffi::c_void,
+            ) -> i32;
+            type NumAdaptersFn = unsafe extern "C" fn(*mut std::ffi::c_void, *mut i32) -> i32;
+            type ActiveFn = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut i32) -> i32;
+            type QueryPmFn = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut AdlPmLogOutput) -> i32;
+
+            let create: CreateFn = std::mem::transmute(GetProcAddress(dll, c"ADL2_Main_Control_Create".as_ptr().cast())?);
+            let num_fn: NumAdaptersFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_Adapter_NumberOfAdapters_Get".as_ptr().cast())?);
+            let active_fn: ActiveFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_Adapter_Active_Get".as_ptr().cast())?);
+            let query_pm_log: QueryPmFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_New_QueryPMLogData_Get".as_ptr().cast())?);
+
+            let mut ctx: *mut std::ffi::c_void = std::ptr::null_mut();
+            if create(adl_malloc, 1, &mut ctx) != 0 || ctx.is_null() {
+                return None;
+            }
+            let mut count = 0i32;
+            if num_fn(ctx, &mut count) != 0 || count <= 0 {
+                return None;
+            }
+            for idx in 0..count {
+                let mut active = 0i32;
+                if active_fn(ctx, idx, &mut active) == 0 && active != 0 {
+                    return Some(Self { ctx, adapter: idx, query_pm_log });
+                }
+            }
+            None
+        }
+    }
+
+    fn read(&mut self) -> Option<(Option<i32>, Option<i32>)> {
+        // ADL_PMLOG_TEMPERATURE_EDGE = 8, ADL_PMLOG_TEMPERATURE_HOTSPOT = 9.
+        const EDGE_IDX: usize = 8;
+        const HOTSPOT_IDX: usize = 9;
+        let mut out = AdlPmLogOutput {
+            size: std::mem::size_of::<AdlPmLogOutput>() as i32,
+            sensors: [AdlSingleSensor { supported: 0, value: 0 }; 256],
+        };
+        // SAFETY: `ctx` and `adapter` were validated in `open()`; `out.size` matches struct size.
+        let rc = unsafe { (self.query_pm_log)(self.ctx, self.adapter, &mut out) };
+        if rc != 0 {
+            return None;
+        }
+        let valid = |s: AdlSingleSensor| (s.supported != 0 && (1..=150).contains(&s.value)).then_some(s.value);
+        let edge = valid(out.sensors[EDGE_IDX]);
+        let hotspot = valid(out.sensors[HOTSPOT_IDX]);
+        (edge.is_some() || hotspot.is_some()).then_some((edge, hotspot))
+    }
+}
+
+#[cfg(test)]
+mod caption_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn one_percent_low_matches_slowest_percentile() {
+        let mut samples = vec![25_000u32; 99]; // 40 fps
+        samples.push(50_000u32); // 1% slowest frame = 20 fps
+        let low1 = one_percent_low_from_us(samples).expect("1% low");
+        assert!((low1 - 20.0).abs() < 0.01);
+        assert!(one_percent_low_from_us([25_000, 25_000]).is_none());
+    }
+
+    #[test]
+    fn window_caption_formats_with_and_without_temps() {
+        assert_eq!(
+            format_window_caption(39.8, Some(36.9), Some((Some(52), Some(70)))),
+            "CNF-KittyGasm (40 fps | 1% 37 | GPU 52°C | Hotspot 70°C)"
+        );
+        assert_eq!(
+            format_window_caption(40.0, Some(38.0), None),
+            "CNF-KittyGasm (40 fps | 1% 38)"
+        );
     }
 }
 
