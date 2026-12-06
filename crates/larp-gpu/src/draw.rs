@@ -126,11 +126,11 @@ enum Quad {
     Pixels(u32, bool),
 }
 
-/// Outcome of [`State::prepare_for`]: ready to record, skipped because its
-/// quad sample mask enables no pixel (`MaskedOut` returns without counting
-/// a drop or notifying occlusion queries), or dropped.
+/// Outcome of [`State::prepare_for`] and [`State::execute_indirect`]: ready to
+/// record, skipped because its quad sample mask enables no pixel (`MaskedOut`
+/// returns without counting a drop or notifying occlusion queries), or dropped.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Prepare {
+pub(crate) enum Prepare {
     Ready,
     MaskedOut,
     Dropped,
@@ -6679,22 +6679,25 @@ impl State {
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. Returns [`Prepare::Ready`] when recorded,
+    /// [`Prepare::MaskedOut`] when skipped by a zero-pixel quad mask (no drop
+    /// and no occlusion-query update), or [`Prepare::Dropped`] if it cannot
+    /// run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Prepare {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Prepare::Dropped;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Prepare::Dropped;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -6702,7 +6705,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Prepare::MaskedOut;
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -6711,12 +6714,12 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Prepare::Dropped;
         };
         // Re-check quad mask once a cold pipeline resolves synchronously,
         // matching the warm fast-path above without a second `host_pipeline` call.
         if kind != DISPATCH && self.is_masked_out(p) {
-            return true;
+            return Prepare::MaskedOut;
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -6746,7 +6749,7 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Prepare::Dropped;
         }
         if stride == 0 {
             why("zero command stride");
@@ -6762,7 +6765,7 @@ impl State {
         }
         let Some(args) = self.memo.find(arguments, u64::from(stride), Asker::Indirect) else {
             why("arguments outside title buffers");
-            return false;
+            return Prepare::Dropped;
         };
         let args_left = args.left(arguments);
         if args_left < u64::from(stride) {
@@ -6784,7 +6787,7 @@ impl State {
                 }
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return Prepare::Dropped;
                 }
             },
             None => None,
@@ -6794,7 +6797,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return false;
+            return Prepare::Dropped;
         };
         let offset = args.offset(arguments);
         if !offset.is_multiple_of(4) {
@@ -6841,7 +6844,7 @@ impl State {
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return Prepare::Dropped;
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -6863,15 +6866,25 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED) == Prepare::Ready,
-            MESH => self.prepare_for(list, false, true) == Prepare::Ready,
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+        let prepared = match kind {
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+            MESH => self.prepare_for(list, false, true),
+            DISPATCH => {
+                if self.bind(list, p, true) {
+                    Prepare::Ready
+                } else {
+                    Prepare::Dropped
+                }
+            }
+            _ => Prepare::Dropped,
         };
-        if !ran {
-            why("prepare failed");
-            return false;
+        match prepared {
+            Prepare::Ready => {}
+            Prepare::MaskedOut => return Prepare::MaskedOut,
+            Prepare::Dropped => {
+                why("prepare failed");
+                return Prepare::Dropped;
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -6933,7 +6946,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        Prepare::Ready
     }
 }
 

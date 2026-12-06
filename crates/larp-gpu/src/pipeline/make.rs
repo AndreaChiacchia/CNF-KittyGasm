@@ -522,17 +522,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
-            let dropped = if pipeline_wait_multi_drop() {
-                u64::MAX
-            } else {
-                p.dropped_frame.load(Ordering::Acquire)
-            };
-            match budgeted_wait(
+            match run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
-                dropped,
+                &p.dropped_frame,
                 frame,
                 pipeline_wait_budget(),
+                |budget| wait_budgeted(p, frame, budget),
+                || p.made.get().is_some(),
             ) {
                 BudgetedWait::SkipQuadVariant => {
                     // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -545,19 +542,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // immediately (0 us) without spending more frame budget or
                     // escalating into a same-frame `wait_for` / inline `claim()`.
                 }
-                BudgetedWait::Wait(budget) => {
-                    wait_budgeted(p, frame, budget);
-                    if p.made.get().is_none() && !pipeline_wait_multi_drop() {
-                        // Record the earliest frame this pipeline missed its budget so
-                        // same-frame repeats take `SkipInFlight` while later frames still
-                        // fall back to `DefaultPath` (#335).
-                        let _ = p.dropped_frame.compare_exchange(
-                            u64::MAX,
-                            frame,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
+                BudgetedWait::Wait(_) => {
+                    // `run_budgeted_wait` already ran `wait_budgeted` and recorded
+                    // `dropped_frame` if `p.made` is still empty.
                 }
                 BudgetedWait::DefaultPath => {
                     if waits_for_all() {
@@ -633,6 +620,42 @@ fn budgeted_wait(
         Some(_) if !lasting && frame <= dropped_frame => BudgetedWait::SkipInFlight,
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Records the earliest frame in which a pipeline missed its budgeted wait.
+/// Preserves the first recorded frame across concurrent recording threads via CAS
+/// so same-frame repeats take `SkipInFlight` while later frames still fall back
+/// to `DefaultPath` (#335).
+fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
+    let _ = dropped_frame.compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
+/// invokes `wait_fn` on `BudgetedWait::Wait`, and records the miss via
+/// [`record_budget_miss`] if `is_ready()` is still false afterward.
+fn run_budgeted_wait(
+    lasting: bool,
+    is_quad_variant: bool,
+    dropped_frame: &AtomicU64,
+    frame: u64,
+    budget: Option<Duration>,
+    wait_fn: impl FnOnce(Duration),
+    is_ready: impl FnOnce() -> bool,
+) -> BudgetedWait {
+    let action = budgeted_wait(
+        lasting,
+        is_quad_variant,
+        dropped_frame.load(Ordering::Acquire),
+        frame,
+        budget,
+    );
+    if let BudgetedWait::Wait(d) = action {
+        wait_fn(d);
+        if !is_ready() {
+            record_budget_miss(dropped_frame, frame);
+        }
+    }
+    action
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -2785,6 +2808,83 @@ mod tests {
         assert_eq!(budgeted_wait(false, false, 10, 10, b), BudgetedWait::SkipInFlight);
         assert_eq!(budgeted_wait(false, false, 11, 10, b), BudgetedWait::SkipInFlight);
         assert_eq!(budgeted_wait(false, false, 10, 11, b), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn dropped_frame_state_transitions_across_same_and_next_frame() {
+        let b = Some(Duration::from_millis(8));
+
+        // 1. A pipeline that finishes within its budgeted wait keeps `dropped_frame == u64::MAX`.
+        let fast = pending("vertex", "v_fast");
+        let mut waited = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                fast.lasting(),
+                fast.base.is_some(),
+                &fast.dropped_frame,
+                10,
+                b,
+                |_| waited += 1,
+                || true,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(waited, 1);
+        assert_eq!(fast.dropped_frame.load(Ordering::Acquire), u64::MAX);
+
+        // 2. First miss on frame 10 records `10`; concurrent/later CAS preserves `10`;
+        //    same-frame repeat returns `SkipInFlight` without re-waiting; next frame
+        //    escalates to `DefaultPath` (#335).
+        let slow = pending("vertex", "v_slow");
+        let mut wait_calls = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                10,
+                b,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(wait_calls, 1);
+        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+
+        // Concurrent miss on a newer frame must not overwrite the earliest frame.
+        record_budget_miss(&slow.dropped_frame, 11);
+        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+
+        // Same-frame repeat skips immediately (0 us, wait_fn not called).
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                10,
+                b,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(wait_calls, 1);
+
+        // Next frame escalates to DefaultPath (#335).
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                11,
+                b,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 1);
     }
 
     #[test]
