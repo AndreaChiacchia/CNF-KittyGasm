@@ -1480,6 +1480,7 @@ mod gpu {
         let shader = build_two_view_cs(&body);
         let mut wrong = Vec::new();
         let mut ran = Vec::new();
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

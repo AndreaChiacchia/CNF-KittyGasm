@@ -6753,15 +6753,15 @@ impl State {
         }
         if stride == 0 {
             why("zero command stride");
-            return false;
+            return Prepare::Dropped;
         }
         if !arguments.is_multiple_of(4) {
             why("unaligned arguments address");
-            return false;
+            return Prepare::Dropped;
         }
         if let Some(at) = count && !at.is_multiple_of(4) {
             why("unaligned count address");
-            return false;
+            return Prepare::Dropped;
         }
         let Some(args) = self.memo.find(arguments, u64::from(stride), Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -6770,12 +6770,12 @@ impl State {
         let args_left = args.left(arguments);
         if args_left < u64::from(stride) {
             why("arguments shorter than one command");
-            return false;
+            return Prepare::Dropped;
         }
         let max_fit = u32::try_from(args_left / u64::from(stride)).unwrap_or(u32::MAX);
         let max = max.min(max_fit);
         if max == 0 {
-            return true;
+            return Prepare::MaskedOut;
         }
         let len = u64::from(stride) * u64::from(max);
         let counter = match count {
@@ -6783,7 +6783,7 @@ impl State {
                 Some(s) if s.left(at) >= 4 && s.offset(at).is_multiple_of(4) => Some((s, at)),
                 Some(_) => {
                     why("count shorter than 4 bytes or unaligned");
-                    return false;
+                    return Prepare::Dropped;
                 }
                 None => {
                     why("count outside title buffers");
@@ -6802,7 +6802,7 @@ impl State {
         let offset = args.offset(arguments);
         if !offset.is_multiple_of(4) {
             why("unaligned arguments offset");
-            return false;
+            return Prepare::Dropped;
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:

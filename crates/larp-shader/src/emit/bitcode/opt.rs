@@ -2192,6 +2192,18 @@ impl Module {
         any_changed
     }
 
+    fn float_bits_k(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        let (_, Const::Float(bits)) = &self.consts[i as usize] else {
+            return None;
+        };
+        Some(*bits)
+    }
+
+    fn float_k(&self, v: V) -> Option<f32> {
+        self.float_bits_k(v).map(f32::from_bits)
+    }
+
     /// [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either

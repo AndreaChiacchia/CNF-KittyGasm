@@ -2105,7 +2105,7 @@ fn amd_host() -> bool {
 /// bare-key lines apply regardless.
 fn warm_fingerprint() -> String {
     let mut h = blake3::Hasher::new();
-    for source in larp_shader::sources() {
+    for source in [larp_shader::SOURCES] {
         h.update(&(source.len() as u64).to_le_bytes());
         h.update(source.as_bytes());
     }
@@ -2882,11 +2882,11 @@ mod tests {
             })
         };
         let mesh_ps = Arc::new(Pending::new(vec![mk_shader("mesh", "m1"), mk_shader("pixel", "p1")], None));
-        let mesh_only = pending("mesh", "m_only");
+        let mesh_only = pending("mesh", "m_only", 0);
         let mesh_quad = Pending::quad_of(&mesh_ps);
         let vs_ps = Arc::new(Pending::new(vec![mk_shader("vertex", "v1"), mk_shader("pixel", "p2")], None));
         let vs_quad = Pending::quad_of(&vs_ps);
-        let compute = pending("compute", "c1");
+        let compute = pending("compute", "c1", 0);
 
         assert!(mesh_ps.is_mesh());
         assert!(mesh_only.is_mesh());
@@ -2901,7 +2901,7 @@ mod tests {
         let b = Some(Duration::from_millis(8));
 
         // 1. A pipeline that finishes within its budgeted wait keeps `dropped_frame == u64::MAX`.
-        let fast = pending("vertex", "v_fast");
+        let fast = pending("vertex", "v_fast", 0);
         let mut waited = 0usize;
         assert_eq!(
             run_budgeted_wait(
@@ -2922,7 +2922,7 @@ mod tests {
         // 2. Non-mesh graphics: first miss on frame 10 records `10`, concurrent `fetch_min`
         //    preserves `10`, same-frame repeat returns `SkipInFlight`, next frame escalates
         //    to `DefaultPath` (#335).
-        let slow_gfx = pending("vertex", "v_slow");
+        let slow_gfx = pending("vertex", "v_slow", 0);
         let mut gfx_waits = 0usize;
         assert_eq!(
             run_budgeted_wait(
@@ -2975,7 +2975,7 @@ mod tests {
 
         // 3. Mesh pipeline: first miss on frame 10 records `10`, then stays `SkipInFlight`
         //    on frame 10, frame 11, and later frames without re-entering `wait_fn`.
-        let slow_mesh = pending("mesh", "m_slow");
+        let slow_mesh = pending("mesh", "m_slow", 0);
         let mut mesh_waits = 0usize;
         assert_eq!(
             run_budgeted_wait(
@@ -3011,7 +3011,7 @@ mod tests {
         assert_eq!(mesh_waits, 1);
 
         // 4. Lasting pipeline stays `DefaultPath` on frame 10 without recording `dropped_frame`.
-        let lasting = pending("compute", "c_lasting");
+        let lasting = pending("compute", "c_lasting", 0);
         let mut lasting_waits = 0usize;
         assert_eq!(
             run_budgeted_wait(
@@ -3033,7 +3033,7 @@ mod tests {
     #[test]
     fn out_of_order_budget_misses_preserve_earliest_frame() {
         let b = Some(Duration::from_millis(8));
-        let gfx = pending("vertex", "v_race");
+        let gfx = pending("vertex", "v_race", 0);
 
         // Thread B finishes first at frame 11 across an `ORIGIN` boundary, then
         // Thread A (which entered earlier at frame 10) finishes and records 10.
@@ -3062,7 +3062,7 @@ mod tests {
 
         // Mesh pipelines also converge to the earliest missed frame `10`, while
         // still taking `SkipInFlight` on frame 11 while workers finish.
-        let mesh = pending("mesh", "m_race");
+        let mesh = pending("mesh", "m_race", 0);
         record_budget_miss(&mesh.dropped_frame, 11);
         record_budget_miss(&mesh.dropped_frame, 10);
         assert_eq!(mesh.dropped_frame.load(Ordering::Acquire), 10);
@@ -3085,7 +3085,7 @@ mod tests {
 
     #[test]
     fn peek_returns_none_without_side_effects_on_cold_pipeline() {
-        let p = pending("vertex", "v_cold");
+        let p = pending("vertex", "v_cold", 0);
         assert!(peek(&p).is_none());
         assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
