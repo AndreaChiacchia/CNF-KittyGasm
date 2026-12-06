@@ -96,6 +96,7 @@ pub fn sources() -> &'static [&'static str] {
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
