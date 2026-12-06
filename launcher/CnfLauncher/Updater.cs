@@ -32,6 +32,9 @@ internal static class Updater
     public const string RepoOwner = "hawttawtyprincess";
     public const string RepoName = "CNF-KittyGasm";
 
+    private static readonly string LatestReleaseWebUrl =
+        $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
+
     private static readonly string LatestReleaseApi =
         $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
 
@@ -42,9 +45,13 @@ internal static class Updater
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = true,
+            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
+        };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd($"CNF-KittyGasm-Launcher/{LauncherVersion}");
-        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return client;
     }
 
@@ -81,68 +88,160 @@ internal static class Updater
     public static async Task<UpdateCheckResult> CheckLatestReleaseAsync(string buildTxtPath, CancellationToken ct = default)
     {
         var current = GetInstalledVersion(buildTxtPath);
+
+        // 1. Primary path: rate-limit-free github.com /releases/latest redirect (never hits 60/hr API 403).
+        string? webError = null;
         try
         {
-            using var resp = await Http.GetAsync(LatestReleaseApi, ct);
-            if (!resp.IsSuccessStatusCode)
+            var webInfo = await CheckViaWebRedirectAsync(current, ct);
+            if (webInfo != null)
             {
-                return new UpdateCheckResult(current, null, false, $"GitHub returned HTTP {(int)resp.StatusCode}");
+                return new UpdateCheckResult(current, webInfo, webInfo.ParsedVersion > current, null);
             }
-
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            var root = doc.RootElement;
-
-            var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
-            var htmlUrl = root.TryGetProperty("html_url", out var urlEl) ? urlEl.GetString() ?? ReleasesPageUrl : ReleasesPageUrl;
-            var remoteVer = TryParseSemVer(tag);
-            if (remoteVer == null)
-            {
-                return new UpdateCheckResult(current, null, false, $"Unrecognized release tag: {tag}");
-            }
-
-            ReleaseAsset? updateZip = null;
-            ReleaseAsset? checksums = null;
-            ReleaseAsset? launcherExe = null;
-            ReleaseAsset? larpExe = null;
-
-            if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var a in assetsEl.EnumerateArray())
-                {
-                    var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
-                    var dl = a.TryGetProperty("browser_download_url", out var dEl) ? dEl.GetString() ?? "" : "";
-                    var size = a.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sVal) ? sVal : 0L;
-                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(dl)) continue;
-
-                    var asset = new ReleaseAsset(name, dl, size);
-                    if (name.EndsWith("-update.zip", StringComparison.OrdinalIgnoreCase) ||
-                        (updateZip == null && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        updateZip = asset;
-                    }
-                    else if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
-                    {
-                        checksums = asset;
-                    }
-                    else if (name.Equals("CnfLauncher.exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        launcherExe = asset;
-                    }
-                    else if (name.Equals("larp.exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        larpExe = asset;
-                    }
-                }
-            }
-
-            var info = new ReleaseInfo(tag, remoteVer, htmlUrl, updateZip, checksums, launcherExe, larpExe);
-            return new UpdateCheckResult(current, info, remoteVer > current, null);
         }
         catch (Exception ex)
         {
-            return new UpdateCheckResult(current, null, false, ex.Message);
+            webError = ex.Message;
         }
+
+        // 2. Fallback: GitHub REST API (if web redirect did not resolve a /releases/tag/<ver> URL).
+        try
+        {
+            var apiInfo = await CheckViaApiAsync(LatestReleaseApi, ct);
+            if (apiInfo != null)
+            {
+                return new UpdateCheckResult(current, apiInfo, apiInfo.ParsedVersion > current, null);
+            }
+            return new UpdateCheckResult(current, null, false, webError ?? "No published GitHub releases found.");
+        }
+        catch (Exception ex)
+        {
+            return new UpdateCheckResult(current, null, false, webError ?? ex.Message);
+        }
+    }
+
+    private static async Task<ReleaseInfo?> CheckViaWebRedirectAsync(Version current, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, LatestReleaseWebUrl);
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"GitHub returned HTTP {(int)resp.StatusCode}");
+
+        var finalUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? "";
+        var tagMatch = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+        if (!tagMatch.Success)
+            return null;
+
+        var tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value);
+        var remoteVer = TryParseSemVer(tag);
+        if (remoteVer == null)
+            return null;
+
+        if (remoteVer <= current)
+        {
+            return new ReleaseInfo(tag, remoteVer, finalUrl, null, null, null, null);
+        }
+
+        // Probe standard CNF-KittyGasm release asset URLs via rate-limit-free HEAD requests.
+        var dlBase = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/{Uri.EscapeDataString(tag)}";
+        var zipName = $"CNF-KittyGasm-{tag}-update.zip";
+        var updateZip = await ProbeAssetAsync(zipName, $"{dlBase}/{zipName}", ct);
+        var checksums = await ProbeAssetAsync("SHA256SUMS.txt", $"{dlBase}/SHA256SUMS.txt", ct);
+        ReleaseAsset? larpExe = null;
+        ReleaseAsset? launcherExe = null;
+        if (updateZip == null)
+        {
+            larpExe = await ProbeAssetAsync("larp.exe", $"{dlBase}/larp.exe", ct);
+            launcherExe = await ProbeAssetAsync("CnfLauncher.exe", $"{dlBase}/CnfLauncher.exe", ct);
+        }
+
+        // If none of the standard asset names matched, try the tag API as a last resort.
+        if (updateZip == null && larpExe == null && launcherExe == null)
+        {
+            try
+            {
+                var apiTag = await CheckViaApiAsync(
+                    $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/tags/{Uri.EscapeDataString(tag)}",
+                    ct);
+                if (apiTag != null) return apiTag;
+            }
+            catch { }
+        }
+
+        return new ReleaseInfo(tag, remoteVer, finalUrl, updateZip, checksums, launcherExe, larpExe);
+    }
+
+    private static async Task<ReleaseAsset?> ProbeAssetAsync(string name, string url, CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Head, url);
+            using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            var size = resp.Content.Headers.ContentLength ?? 0L;
+            return new ReleaseAsset(name, url, size);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<ReleaseInfo?> CheckViaApiAsync(string apiUrl, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+        req.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"GitHub API returned HTTP {(int)resp.StatusCode}");
+        }
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        var root = doc.RootElement;
+
+        var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
+        var htmlUrl = root.TryGetProperty("html_url", out var urlEl) ? urlEl.GetString() ?? ReleasesPageUrl : ReleasesPageUrl;
+        var remoteVer = TryParseSemVer(tag);
+        if (remoteVer == null) return null;
+
+        ReleaseAsset? updateZip = null;
+        ReleaseAsset? checksums = null;
+        ReleaseAsset? launcherExe = null;
+        ReleaseAsset? larpExe = null;
+
+        if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in assetsEl.EnumerateArray())
+            {
+                var name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                var dl = a.TryGetProperty("browser_download_url", out var dEl) ? dEl.GetString() ?? "" : "";
+                var size = a.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sVal) ? sVal : 0L;
+                if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(dl)) continue;
+
+                var asset = new ReleaseAsset(name, dl, size);
+                if (name.EndsWith("-update.zip", StringComparison.OrdinalIgnoreCase) ||
+                    (updateZip == null && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
+                {
+                    updateZip = asset;
+                }
+                else if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    checksums = asset;
+                }
+                else if (name.Equals("CnfLauncher.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    launcherExe = asset;
+                }
+                else if (name.Equals("larp.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    larpExe = asset;
+                }
+            }
+        }
+
+        return new ReleaseInfo(tag, remoteVer, htmlUrl, updateZip, checksums, launcherExe, larpExe);
     }
 
     public static async Task DownloadAndStageUpdateAsync(

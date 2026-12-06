@@ -58,6 +58,19 @@ public partial class MainWindow : Window
                     Close();
                     break;
                 }
+                if (args[i] == "--test-update")
+                {
+                    verifyUi = true;
+                    var outPath = args[i + 1];
+                    _ = Task.Run(async () =>
+                    {
+                        var r = await Updater.CheckLatestReleaseAsync(BuildTxt);
+                        var line = $"current={Updater.FormatVersion(r.CurrentVersion)} latest={r.Latest?.TagName ?? "none"} available={r.UpdateAvailable} error={r.Error ?? "none"} url={r.Latest?.HtmlUrl ?? "none"}";
+                        File.WriteAllText(outPath, line + Environment.NewLine);
+                        Dispatcher.Invoke(Close);
+                    });
+                    break;
+                }
             }
             if (!verifyUi)
             {
