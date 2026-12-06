@@ -369,6 +369,7 @@ fn choose() -> Option<Picked<LUID>> {
         );
     }
     let asked = std::env::var("LARP_ADAPTER")
+        .or_else(|_| std::env::var("LARP_D3D12_ADAPTER"))
         .ok()
         .filter(|v| !v.trim().is_empty());
     let mut pick = None;
