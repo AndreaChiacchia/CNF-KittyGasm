@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+mod gpumarks;
 mod made;
 mod heaps;
 mod sparse;

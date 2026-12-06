@@ -26,6 +26,7 @@ developer or publisher.
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 | **[Modding: Getting Started with ScriptHook VI](docs/modding.md)** | Install ScriptHook VI on larp, check that it runs, and write a first `.asi` plugin with its native SDK |
 | **[Contributing](./CONTRIBUTING.md)** | How to report bugs, propose fixes, and submit changes to the fork |
+| **[GPU Debugging & Profiling Tools](docs/gpu-tools.md)** | PIX, D3D12 debug layer & DRED, Nsight Graphics/Systems/Aftermath, Streamline, RenderDoc, Vulkan validation under Proton |
 
 ---
 
