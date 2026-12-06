@@ -35,6 +35,7 @@ public partial class MainWindow : Window
     private bool _loading;
     private bool _running;
     private bool _updating;
+    private int? _lastCrashExitCode;
     private ReleaseInfo? _availableUpdate;
     private Storyboard? _clockTick;
 
@@ -111,6 +112,7 @@ public partial class MainWindow : Window
         report.AppendLine("CloseButton:    " + CheckHit(RootCanvas, CloseButton));
         report.AppendLine("PlayButton:     " + CheckHit(RootCanvas, PlayButton));
         report.AppendLine("UpdateButton:   " + CheckHit(RootCanvas, UpdateButton));
+        report.AppendLine("BugButton:      " + CheckHit(RootCanvas, BugButton));
         report.AppendLine("DisplayModeBox: " + CheckHit(RootCanvas, DisplayModeBox));
         report.AppendLine("MenuStyleBox:   " + CheckHit(RootCanvas, MenuStyleBox));
         report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
@@ -350,8 +352,12 @@ public partial class MainWindow : Window
         }
 
         _running = true;
+        _lastCrashExitCode = null;
         PlayButton.IsEnabled = false;
+        UpdateButton.IsEnabled = false;
+        BugButton.IsEnabled = false;
         PlayButton.Content = "Running GTA VI…";
+        StatusText.Foreground = (Brush)FindResource("TextMuted");
         StatusText.Text = "Game is running. Press F10 in-game for settings, Restart game, or Quit game.";
 
         var isSeriesS = SelectedTag(ConsoleBox) == "series-s";
@@ -360,6 +366,7 @@ public partial class MainWindow : Window
             + (isSeriesS ? " -SeriesS" : "")
             + (keepIntro ? " -Intro" : "");
 
+        int? crashCode = null;
         try
         {
             var psi = new ProcessStartInfo
@@ -386,6 +393,12 @@ public partial class MainWindow : Window
             {
                 await Task.Delay(1500);
             }
+
+            var titleCode = BugReporter.TryReadTitleExitCode(PlayLog);
+            if (titleCode is int c && c != 0)
+            {
+                crashCode = c;
+            }
         }
         catch (Exception ex)
         {
@@ -394,12 +407,96 @@ public partial class MainWindow : Window
         finally
         {
             _running = false;
+            _lastCrashExitCode = crashCode;
             PlayButton.Content = "▶   Play GTA VI";
             LoadFromDisk();
+            UpdateButton.IsEnabled = !_updating;
+            BugButton.IsEnabled = true;
             WindowState = WindowState.Normal;
             Activate();
             _clockTick?.Resume(this);
-            StatusText.Text = "Game exited. Ready to launch again.";
+            if (crashCode is int code)
+            {
+                StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+                StatusText.Text = $"Game exited unexpectedly ({BugReporter.FormatExitCode(code)}) — click Bug to package redacted logs.";
+            }
+            else
+            {
+                StatusText.Foreground = (Brush)FindResource("TextMuted");
+                StatusText.Text = "Game exited. Ready to launch again.";
+            }
+        }
+
+        if (crashCode is int failedCode)
+        {
+            var ask = MessageBox.Show(
+                $"GTA VI exited unexpectedly with code {BugReporter.FormatExitCode(failedCode)}.\n\n" +
+                "Would you like to package redacted logs (larp zip-logs) and open a pre-filled GitHub bug report draft in your browser?\n\n" +
+                "Nothing is uploaded automatically — you review everything before submitting.",
+                "CNF-KittyGasm — Crash Helper",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (ask == MessageBoxResult.Yes)
+            {
+                await RunGuidedBugReportAsync(failedCode);
+            }
+        }
+    }
+
+    private async void BugButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_running || _updating) return;
+
+        var confirm = MessageBox.Show(
+            "Prepare a GitHub bug report?\n\n" +
+            "This will:\n" +
+            "1. Run 'larp.exe zip-logs' to create a path-redacted log archive.\n" +
+            "2. Open File Explorer with that .zip highlighted so you can inspect it.\n" +
+            "3. Open a pre-filled GitHub issue draft in your browser.\n\n" +
+            "Nothing is sent automatically — you review and submit it yourself.",
+            "CNF-KittyGasm — Report Bug",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Information);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        await RunGuidedBugReportAsync(_lastCrashExitCode);
+    }
+
+    private async Task RunGuidedBugReportAsync(int? exitCode)
+    {
+        BugButton.IsEnabled = false;
+        var prevText = StatusText.Text;
+        try
+        {
+            StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+            StatusText.Text = "Packaging redacted logs with larp.exe zip-logs…";
+
+            var ctx = new BugReportContext(
+                CnfRoot: CnfRoot,
+                BuildVersion: Updater.FormatVersion(Updater.GetInstalledVersion(BuildTxt)),
+                ConsoleProfile: SelectedTag(ConsoleBox),
+                Resolution: SelectedTag(ResolutionBox),
+                Upscaler: SelectedTag(UpscalerBox),
+                FrameGen: SelectedTag(FrameGenBox),
+                ExitCode: exitCode);
+
+            var result = await BugReporter.PrepareReportAsync(ctx);
+            BugReporter.OpenReportInBrowserAndExplorer(result);
+
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = result.ZipPath != null
+                ? $"✓ Draft opened in browser — drag {Path.GetFileName(result.ZipPath)} into the issue."
+                : "✓ Bug report draft opened in browser.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Foreground = (Brush)FindResource("TextMuted");
+            StatusText.Text = prevText;
+            MessageBox.Show("Could not prepare bug report: " + ex.Message, "CNF-KittyGasm", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            BugButton.IsEnabled = !_running;
         }
     }
 

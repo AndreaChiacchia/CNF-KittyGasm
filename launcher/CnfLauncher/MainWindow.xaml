@@ -357,8 +357,8 @@
                                     <Button x:Name="PlayButton"
                                             Grid.Column="0"
                                             Content="▶   Play GTA VI"
-                                            MinWidth="168"
-                                            Padding="18,9"
+                                            MinWidth="156"
+                                            Padding="15,9"
                                             Style="{StaticResource PrimaryButton}"
                                             Click="PlayButton_Click"/>
 
@@ -366,13 +366,20 @@
                                         <Button x:Name="UpdateButton"
                                                 Content="↻ Update"
                                                 Style="{StaticResource SecondaryButton}"
-                                                Padding="11,9"
-                                                Margin="0,0,6,0"
+                                                Padding="10,9"
+                                                Margin="0,0,5,0"
                                                 ToolTip="Check GitHub for CNF-KittyGasm updates"
                                                 Click="UpdateButton_Click"/>
-                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="10,9" Margin="0,0,6,0" Click="OpenLog_Click"/>
-                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="10,9" Margin="0,0,6,0" Click="OpenSettings_Click"/>
-                                        <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="10,9" Click="Close_Click"/>
+                                        <Button x:Name="BugButton"
+                                                Content="Bug"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Padding="9,9"
+                                                Margin="0,0,5,0"
+                                                ToolTip="Package redacted logs (larp zip-logs) and open a pre-filled GitHub bug report"
+                                                Click="BugButton_Click"/>
+                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenLog_Click"/>
+                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenSettings_Click"/>
+                                        <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="9,9" Click="Close_Click"/>
                                     </StackPanel>
                                 </Grid>
                             </Grid>
