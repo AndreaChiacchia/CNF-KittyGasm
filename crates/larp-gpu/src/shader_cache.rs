@@ -37,19 +37,8 @@ pub fn use_shader_cache(dir: PathBuf) {
 }
 
 /// Shaders found in the cache and translated since the start.
-pub fn counts() -> (u64, u64) {
+pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
-}
-
-/// Probes the host GPU descriptor heap limit and wave size so offline
-/// pre-warming produces the exact same cache keys as `larp run`.
-pub fn probe_host() {
-    crate::descriptor::host::probe_view_limit();
-}
-
-/// Translates `container` into the configured shader cache if not already cached.
-pub fn warm_shader(container: &[u8]) -> Result<(), String> {
-    host_shader(container).map(|_| ())
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
