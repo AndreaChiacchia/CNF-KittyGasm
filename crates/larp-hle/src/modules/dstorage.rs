@@ -879,20 +879,18 @@ fn workers_from(value: Option<&str>, all: usize) -> usize {
     }
 }
 
-/// The baseline worker count (larp #526): one per processor, less two on a
-/// machine of six or more, so the frame's own threads keep two processors.
+/// The baseline worker count: a quarter of logical processors (`2..=8`),
+/// avoiding CPU contention with the title's render threads during heavy
+/// 4K asset streaming. Explicit `LARP_DSTORAGE_WORKERS=<n>` still wins.
 fn default_worker_count(parallelism: usize) -> usize {
-    if parallelism >= 6 {
-        (parallelism - 2).max(2)
-    } else {
-        parallelism
-    }
+    shared_workers(parallelism)
 }
 
 /// The priority each worker thread takes on startup
 /// (`LARP_DSTORAGE_PRIORITY`): the Win32 `THREAD_PRIORITY` value, clamped
-/// to -2..=2 (below normal, below normal, normal, above normal, highest).
-/// Unset: 0, normal priority. Read once, when the scheduler first starts.
+/// to -2..=2 (lowest, below normal, normal, above normal, highest).
+/// Unset: -1, below normal priority so streaming never starves rendering.
+/// Read once, when the scheduler first starts.
 fn priority() -> i32 {
     static PRIORITY: OnceLock<i32> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -907,12 +905,12 @@ fn priority() -> i32 {
     })
 }
 
-/// [`priority`] from the switch's value: unset or not a number is normal
-/// priority, and anything else is clamped to -2..=2.
+/// [`priority`] from the switch's value: unset or not a number is below
+/// normal (-1), and anything else is clamped to -2..=2.
 fn priority_from(value: Option<&str>) -> i32 {
     value
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(0)
+        .unwrap_or(-1)
         .clamp(-2, 2)
 }
 
@@ -2379,12 +2377,11 @@ mod queue_tests {
         assert_eq!(shared_workers(64), 8);
     }
 
-    /// The workers switch: `auto` is [`shared_workers`], a positive number is
-    /// itself clamped to 1..=64, and unset (or not a positive number) is one
-    /// per processor, the baseline.
+    /// The workers switch: `auto` and unset use [`shared_workers`], and a
+    /// positive number is itself clamped to 1..=64.
     #[test]
     fn the_workers_switch_is_auto_a_count_or_every_processor() {
-        assert_eq!(workers_from(None, 16), 14, "unset: one per processor, less two");
+        assert_eq!(workers_from(None, 16), 4, "unset: shared quarter baseline");
         assert_eq!(workers_from(Some("auto"), 16), 4);
         assert_eq!(workers_from(Some(" auto "), 12), 3, "trimmed");
         assert_eq!(workers_from(Some("4"), 16), 4);
@@ -2392,35 +2389,35 @@ mod queue_tests {
         assert_eq!(workers_from(Some("64"), 16), 64);
         assert_eq!(workers_from(Some("65"), 16), 64, "clamped");
         assert_eq!(workers_from(Some("100000"), 16), 64, "clamped");
-        assert_eq!(workers_from(Some("0"), 16), 14, "not positive: baseline");
-        assert_eq!(workers_from(Some("-4"), 16), 14, "not positive: baseline");
-        assert_eq!(workers_from(Some("many"), 16), 14, "not a number: baseline");
-        assert_eq!(workers_from(Some(""), 16), 14, "empty: baseline");
+        assert_eq!(workers_from(Some("0"), 16), 4, "not positive: baseline");
+        assert_eq!(workers_from(Some("-4"), 16), 4, "not positive: baseline");
+        assert_eq!(workers_from(Some("many"), 16), 4, "not a number: baseline");
+        assert_eq!(workers_from(Some(""), 16), 4, "empty: baseline");
     }
 
-    /// The priority switch: unset is normal (0), and anything else is clamped
-    /// to -2..=2, the Win32 thread priorities around normal.
+    /// The priority switch: unset is below normal (-1), and anything else is
+    /// clamped to -2..=2, the Win32 thread priorities around normal.
     #[test]
     fn the_priority_switch_is_clamped_around_normal() {
-        assert_eq!(priority_from(None), 0, "unset: normal");
+        assert_eq!(priority_from(None), -1, "unset: below normal");
         assert_eq!(priority_from(Some("2")), 2, "highest");
-        assert_eq!(priority_from(Some("-2")), -2, "below normal");
+        assert_eq!(priority_from(Some("-2")), -2, "lowest");
         assert_eq!(priority_from(Some("0")), 0);
         assert_eq!(priority_from(Some(" -1 ")), -1, "trimmed");
         assert_eq!(priority_from(Some("7")), 2, "clamped");
         assert_eq!(priority_from(Some("-15")), -2, "clamped");
-        assert_eq!(priority_from(Some("high")), 0, "not a number: normal");
-        assert_eq!(priority_from(Some("")), 0);
+        assert_eq!(priority_from(Some("high")), -1, "not a number: below normal");
+        assert_eq!(priority_from(Some("")), -1);
     }
 
     #[test]
-    fn default_worker_count_reserves_cores_at_six_or_more() {
-        assert_eq!(default_worker_count(1), 1);
-        assert_eq!(default_worker_count(4), 4);
-        assert_eq!(default_worker_count(5), 5);
-        assert_eq!(default_worker_count(6), 4);
-        assert_eq!(default_worker_count(8), 6);
-        assert_eq!(default_worker_count(24), 22);
+    fn default_worker_count_matches_shared_quarter_baseline() {
+        assert_eq!(default_worker_count(1), 2);
+        assert_eq!(default_worker_count(4), 2);
+        assert_eq!(default_worker_count(12), 3);
+        assert_eq!(default_worker_count(16), 4);
+        assert_eq!(default_worker_count(24), 6);
+        assert_eq!(default_worker_count(64), 8);
     }
 
     /// larp #526: a lane whose front read does not fit the staging left does

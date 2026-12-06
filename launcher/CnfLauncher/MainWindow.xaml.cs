@@ -134,25 +134,25 @@ public partial class MainWindow : Window
             // Read launch.ps1 env vars
             var launchText = File.Exists(LaunchPs1) ? File.ReadAllText(LaunchPs1) : "";
             var displayMode = ReadPsEnv(launchText, "LARP_DISPLAY_MODE") ?? "borderless";
-            var controls = ReadPsEnv(launchText, "LARP_CONTROLS") ?? "controller";
+            var controls = ReadPsEnv(launchText, "LARP_CONTROLS") ?? "auto";
             var skipIntro = (ReadPsEnv(launchText, "LARP_SKIP_INTRO") ?? "1") == "1";
 
             SelectTag(DisplayModeBox, displayMode, "borderless");
-            SelectTag(ControlsBox, controls, "controller");
+            SelectTag(ControlsBox, controls, "auto");
             SkipIntroCheck.IsChecked = skipIntro;
 
-            // Read settings.ini
+            // Read settings.ini (safe console-stock fallbacks when keys are unset)
             var s = ParseIni(SettingsIni);
             SelectTag(ResolutionBox, Get(s, "resolution", "2560x1440"), "2560x1440");
-            SelectTag(FrameRateBox, Get(s, "frame_rate", "40"), "40");
+            SelectTag(FrameRateBox, Get(s, "frame_rate", "30"), "30");
 
             var upscaler = Get(s, "upscaler", "fsr").ToLowerInvariant();
-            var upMode = Get(s, "upscaler_mode", "native").ToLowerInvariant();
-            var scaleMode = Get(s, "scaling_mode", "1/1").ToLowerInvariant();
+            var upMode = Get(s, "upscaler_mode", "quality").ToLowerInvariant();
+            var scaleMode = Get(s, "scaling_mode", "2/3").ToLowerInvariant();
             var upscalerTag = upscaler == "fsr"
                 ? "fsr:" + upMode
                 : (scaleMode == "1/1" ? "off:1/1" : "off:2/3");
-            SelectTag(UpscalerBox, upscalerTag, "fsr:native");
+            SelectTag(UpscalerBox, upscalerTag, "fsr:quality");
 
             var fg = Get(s, "frame_generation", "off").ToLowerInvariant();
             SelectTag(FrameGenBox, fg == "2x" ? "fsr2x" : "off", "off");
@@ -167,9 +167,9 @@ public partial class MainWindow : Window
             var waterTag = (refl == "ultra" || wtess == "ultra") ? "ultra"
                 : (refl == "high" || wtess == "high") ? "high"
                 : "default";
-            SelectTag(WaterPresetBox, waterTag, "high");
+            SelectTag(WaterPresetBox, waterTag, "default");
 
-            var mipBias = Get(s, "manual_mip_bias", "-0.5");
+            var mipBias = Get(s, "manual_mip_bias", "default");
             SharpTexCheck.IsChecked = mipBias.StartsWith("-", StringComparison.Ordinal);
             MotionBlurCheck.IsChecked = Get(s, "motion_blur", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
 
