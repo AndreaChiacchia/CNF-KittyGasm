@@ -365,12 +365,13 @@ fn trigger_rumble_wall_mode() -> bool {
 }
 
 fn vibration(level: f32) -> Trigger {
+    static WALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(trigger_rumble_wall_mode);
     if level <= 0.0 {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if trigger_rumble_wall_mode() {
+    if *WALL {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;

@@ -868,13 +868,24 @@ fn workers() -> usize {
 
 /// [`workers`] from the switch's value and the processor count.
 fn workers_from(value: Option<&str>, all: usize) -> usize {
+    let baseline = default_worker_count(all);
     match value.map(str::trim) {
         Some("auto") => shared_workers(all),
         Some(value) => match value.parse::<i64>() {
             Ok(n) if n > 0 => n.min(64) as usize,
-            _ => all,
+            _ => baseline,
         },
-        None => all,
+        None => baseline,
+    }
+}
+
+/// The baseline worker count (larp #526): one per processor, less two on a
+/// machine of six or more, so the frame's own threads keep two processors.
+fn default_worker_count(parallelism: usize) -> usize {
+    if parallelism >= 6 {
+        (parallelism - 2).max(2)
+    } else {
+        parallelism
     }
 }
 
@@ -1017,6 +1028,15 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // larp #526: its bytes are in the mip buffer; the staging it held is
+        // free for the next read while the buffer is detiled and copied.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut held = scheduler.lock();
+            held.release_staging(&mut job);
+            if std::mem::take(&mut held.starved) {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -1045,19 +1065,34 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
+        // larp #526: the most deserving lane's front read (class virtual
+        // time, then lane clock, then submission order) among those whose
+        // front read fits the staging left, so one large read waiting for
+        // room does not hold up the smaller reads of other lanes behind it
+        // (head-of-line blocking). With nothing staged any read starts.
+        let mut any_busy = false;
+        let id = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, request, _, _) = l.reads.front()?;
+                any_busy = true;
+                let fits = self.staged == 0
+                    || self.staged.saturating_add(staging_bytes(request)) <= self.staging;
+                fits.then_some(((self.clock[l.class], l.class, l.clock, *seq), id))
+            })
+            .min()
+            .map(|(_, id)| id);
+        let Some(id) = id else {
+            if any_busy {
+                self.starved = true;
+                stats::refused();
+            }
             return None;
-        }
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let staging = staging_bytes(&lane.reads.front()?.1);
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1074,6 +1109,12 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// Gives back a running read's staging before it finishes (larp #526):
+    /// a read into a mip buffer holds none once its bytes are in.
+    fn release_staging(&mut self, job: &mut Job) {
+        self.staged -= std::mem::take(&mut job.staging);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -2343,7 +2384,7 @@ mod queue_tests {
     /// per processor, the baseline.
     #[test]
     fn the_workers_switch_is_auto_a_count_or_every_processor() {
-        assert_eq!(workers_from(None, 16), 16, "unset: one per processor");
+        assert_eq!(workers_from(None, 16), 14, "unset: one per processor, less two");
         assert_eq!(workers_from(Some("auto"), 16), 4);
         assert_eq!(workers_from(Some(" auto "), 12), 3, "trimmed");
         assert_eq!(workers_from(Some("4"), 16), 4);
@@ -2351,10 +2392,10 @@ mod queue_tests {
         assert_eq!(workers_from(Some("64"), 16), 64);
         assert_eq!(workers_from(Some("65"), 16), 64, "clamped");
         assert_eq!(workers_from(Some("100000"), 16), 64, "clamped");
-        assert_eq!(workers_from(Some("0"), 16), 16, "not positive: baseline");
-        assert_eq!(workers_from(Some("-4"), 16), 16, "not positive: baseline");
-        assert_eq!(workers_from(Some("many"), 16), 16, "not a number: baseline");
-        assert_eq!(workers_from(Some(""), 16), 16, "empty: baseline");
+        assert_eq!(workers_from(Some("0"), 16), 14, "not positive: baseline");
+        assert_eq!(workers_from(Some("-4"), 16), 14, "not positive: baseline");
+        assert_eq!(workers_from(Some("many"), 16), 14, "not a number: baseline");
+        assert_eq!(workers_from(Some(""), 16), 14, "empty: baseline");
     }
 
     /// The priority switch: unset is normal (0), and anything else is clamped
@@ -2370,6 +2411,60 @@ mod queue_tests {
         assert_eq!(priority_from(Some("-15")), -2, "clamped");
         assert_eq!(priority_from(Some("high")), 0, "not a number: normal");
         assert_eq!(priority_from(Some("")), 0);
+    }
+
+    #[test]
+    fn default_worker_count_reserves_cores_at_six_or_more() {
+        assert_eq!(default_worker_count(1), 1);
+        assert_eq!(default_worker_count(4), 4);
+        assert_eq!(default_worker_count(5), 5);
+        assert_eq!(default_worker_count(6), 4);
+        assert_eq!(default_worker_count(8), 6);
+        assert_eq!(default_worker_count(24), 22);
+    }
+
+    /// larp #526: a lane whose front read does not fit the staging left does
+    /// not hold up a smaller read of another lane; the first read of all
+    /// starts whatever its size.
+    #[test]
+    fn start_bypasses_head_of_line_blocking_across_lanes() {
+        let mut lanes = lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 64));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+
+        read(&mut lanes, 1, 0, 20 << 20);
+        submitted(&mut lanes, 1);
+        let mut large = lanes.start().expect("a read larger than staging starts with nothing staged");
+        assert_eq!(large.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.release_staging(&mut large);
+        assert_eq!((lanes.staged, large.staging), (0, 0));
+        lanes.finish(&large, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        read(&mut lanes, 2, 0, 10 << 20);
+        submitted(&mut lanes, 2);
+        let hold = lanes.start().expect("10 MiB fits");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        read(&mut lanes, 1, 0, 12 << 20);
+        submitted(&mut lanes, 1);
+        read(&mut lanes, 2, 0, 4 << 20);
+        submitted(&mut lanes, 2);
+        let small = lanes.start().expect("lane 2's 4 MiB passes lane 1's 12 MiB");
+        assert_eq!(small.lane, 2);
+        assert_eq!(lanes.staged, 14 << 20);
+        assert!(!lanes.starved);
+
+        assert!(lanes.start().is_none(), "12 MiB does not fit beside 14 MiB");
+        assert!(lanes.starved);
+
+        lanes.finish(&hold, Ok(()));
+        lanes.finish(&small, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let now = lanes.start().expect("lane 1 starts once staging is free");
+        assert_eq!(now.lane, 1);
+        lanes.finish(&now, Ok(()));
     }
 
     /// A `Lanes` for the scheduler's own tests.
