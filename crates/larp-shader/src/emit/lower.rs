@@ -13758,8 +13758,7 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        let picked_stride = self.slot_stride(src)?;
-        if let Some(stride) = picked_stride
+        if let Some(stride) = self.slot_stride(src)?
             && let Some(element) = index
             && !typed
             && used.is_none()
@@ -13853,6 +13852,7 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -13864,62 +13864,40 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
-                let load_guard = if !uav
-                    && !typed
-                    && used.is_none()
-                    && let Some(stride) = picked_stride
-                {
-                    let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
-                    let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
-                    let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
-                    let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
-                    Some(match guard {
-                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
-                        None => is_buffer,
-                    })
-                } else {
-                    None
-                };
-                let at = self.begin_guarded(load_guard);
-                let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
-                    let b = l.cur;
                     let r = l.s.op(
-                        b,
+                        c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(b, r, 0);
+                    let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let b = self.cur;
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next);
-                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
-                    let high = self.s.m.select(b, straddles, high, zero);
-                    x = self.s.m.bin(b, Bin::Or, x, high);
+                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
+                    let high = self.s.m.select(c, straddles, high, zero);
+                    x = self.s.m.bin(c, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(b, Bin::And, x, ones);
+                x = self.s.m.bin(c, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(b, Bin::Shl, x, up);
-                    x = self.s.m.bin(b, Bin::AShr, x, up);
+                    x = self.s.m.bin(c, Bin::Shl, x, up);
+                    x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
-                let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -14121,53 +14099,6 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
-            }
-            return Ok(());
-        }
-        // Guard read-only ResourceHeap rawBufferLoad on the slot stride table
-        // so non-buffer / null / Texture2D slots never execute a buffer load.
-        if !typed
-            && !uav
-            && used.is_none()
-            && index.is_none()
-            && !d16
-            && !halves
-            && let Some(stride) = picked_stride
-        {
-            let Some(Operand::Vector { reg, .. }) = *data else {
-                return Err("a buffer result");
-            };
-            let zero = self.s.m.i32(0);
-            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
-            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
-            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
-            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
-            let load_guard = match guard {
-                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
-                None => is_buffer,
-            };
-            let at = self.begin_guarded(Some(load_guard));
-            let h = self.handle(site, src, false, (11 | u, 0))?;
-            let mask = self.s.m.i8((1u8 << count) - 1);
-            let align = self.s.m.i32(4);
-            let b = self.cur;
-            let r = self.s.op(
-                b,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, off, iu, mask, align],
-            );
-            let mut vals = Vec::new();
-            for k in 0..count {
-                let x = self.s.m.extract(b, r, k);
-                let x = self.as_int(x);
-                vals.push((x, zero));
-            }
-            let vals = self.end_guarded(at, &vals);
-            for (k, x) in vals.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
