@@ -730,6 +730,11 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
+/// The entries given to the writer and not written yet.
+pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     let bytes = blob.len();
