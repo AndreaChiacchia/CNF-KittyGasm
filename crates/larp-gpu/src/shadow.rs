@@ -1622,16 +1622,22 @@ pub(crate) fn let_go_idle() {
     if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
     }
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    if let Some(f) = crate::cardmem::figures()
-        && f.budget > 0
-    {
-        let threshold_80 = f.budget / 10 * 8;
-        let threshold_90 = f.budget / 10 * 9;
-        if f.used >= threshold_90 || f.used > f.target() {
-            idle_ms = idle_ms.min(250);
-        } else if f.used >= threshold_80 {
-            idle_ms = idle_ms.min(500);
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut vram_idle_ms = idle_ms;
+    if let Some(f) = crate::cardmem::figures() {
+        if f.budget > 0 {
+            let threshold_80 = f.budget / 10 * 8;
+            let threshold_90 = f.budget / 10 * 9;
+            if f.used >= threshold_90 || f.used > f.target() {
+                vram_idle_ms = vram_idle_ms.min(250);
+            } else if f.used >= threshold_80 {
+                vram_idle_ms = vram_idle_ms.min(500);
+            }
+        }
+        // With the card's memory at its target, a window whose copy is in
+        // it goes after the shortest wait, whatever the PC's memory says.
+        if f.used + f.reserve() >= f.target() {
+            vram_idle_ms = vram_idle_ms.min(2_000);
         }
     }
     let gone: Vec<Arc<Shadow>> = {
@@ -1641,11 +1647,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

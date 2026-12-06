@@ -4558,7 +4558,9 @@ mod tests {
             for dimension in 2..=10 {
                 let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(float(desc), "format {format}, dimension {dimension}");
-                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+                // Single cubes (9) are intentionally promoted to 1-cube arrays (10) in `srv_desc`.
+                let expected = if dimension == 9 { 10 } else { dimension };
+                assert_eq!(desc.ViewDimension.0 as u32, expected);
             }
             // No dimension, a buffer, a structure: the 2D null of `null_view`.
             for dimension in [0, 1, 11] {

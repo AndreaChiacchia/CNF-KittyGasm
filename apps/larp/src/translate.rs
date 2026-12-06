@@ -828,7 +828,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let cache_dir = cfg.cache_subdir("shaders")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
+    let pipelines_dir = cfg.cache_subdir("pipelines")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone(), pipelines_dir);
     larp_hle::modules::d3d12x::probe_shader_cache_host();
     println!("shader cache {}", cache_dir.display());
     println!(
