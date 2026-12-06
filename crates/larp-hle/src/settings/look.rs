@@ -51,6 +51,8 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Closes the game (two presses).
+    Quit,
 }
 
 struct Section {
@@ -74,7 +76,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.effects", &["depth_of_field", "vignette", "aim_vignette", "dark_edges"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*restart", "*quit"]),
         ],
     ),
     (
@@ -161,6 +163,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -258,7 +263,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::Restart | Item::Quit => {}
     }
 }
 
@@ -272,6 +277,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -331,6 +337,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if !quit_armed {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
+                    } else {
+                        menu::quit(s);
                     }
                 }
             }
@@ -515,6 +530,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -616,6 +639,12 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
