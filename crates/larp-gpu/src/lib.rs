@@ -134,7 +134,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
 /// `LARP_RT=off` (read once): every ray the title traces misses and no structure is
 /// built (`rt`'s docs); otherwise hardware ray tracing where the card has tier 1.1. For F1's
 /// RAYS row.
