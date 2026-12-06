@@ -86,6 +86,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+| `LARP_EXIT_GAME` | `0` | unset (on) | Pause menu → **Game** shows the title's own **Exit** item (hidden on consoles); after its "Quit Game" warning the run ends as the window's close button ends it (suspended, pipeline cache saved) instead of the scripts loading the last save. `0` leaves both to the title. Game build 1.0.2.1 only. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

@@ -1115,6 +1115,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
             let mut beside = vec![0u8; out.len()];
             let n = inflate(source, &mut beside).map_err(|hr| fail(request, hr, "zlib"))?;
             out[..n].copy_from_slice(&beside[..n]);
+            crate::exitgame::patch_inflated(&mut out[..n]);
             Ok(n)
         }
     }
