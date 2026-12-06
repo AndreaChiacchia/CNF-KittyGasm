@@ -1,3 +1,17 @@
+# CNF-KittyGasm (`v1.0.0`)
+
+An AMD-tuned fork of [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later) built on top of `v1.1.6-amd` + community PRs, with quality-of-life upgrades, a **Simpsons-style Kit-Cat Klock** pre-play WPF launcher, and a high-speed **Nyan Cat** shader loading bar.
+
+**This repository contains no game files, code, or assets.** You must supply your own legally owned copy of the title. All upstream credits belong to [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp), [VIctory](https://github.com/Marvisak/VIctory), and the community PR authors.
+
+### What's New in CNF-KittyGasm `v1.0.0`
+- **AMD RDNA 3/4 + Community Performance Stack:** Built on `v1.1.6-amd` + community PRs including `#526` (DirectStorage HoL + xmem page reclaim), `#572` (multi-drop pipeline budget), `#604` (AMD copy slab), `#645` (scoped UAV barriers, batched transitions, waitable pacing), `#654` (Pro Audio sound threads), upstream `e168b47` (RAM-aware pipeline workers + compute-first queue, keeping AMD's 8-worker `#208` cap), and `4778214` (memory telemetry + opt-in `LARP_MEMORY_ORPHANS=1`), without `#637`'s GPU-side regressions on AMD.
+- **Kit-Cat Klock Pre-Play Launcher (`launcher/CnfLauncher`):** Custom-shaped animated WPF launcher (ticking cartoon eyes, swinging tail, settings inside the golden clock belly) to configure Display Mode (`Borderless / Windowed / Exclusive Fullscreen`), Resolution, FPS Cap, FSR 4 / AA, Frame Gen, Exposure, Water preset, Input profile, Console profile, and `F10` style before launching.
+- **In-Game `F10` Menu Restart & Quit:** Classic `F10` panel now includes **Restart game** right above **Quit game** (matching the Tabbed New Look).
+- **Zooming Nyan Cat Shader Bar & Clean Window Title:** Pixel-art Nyan Cat squadron over a wavy 6-stripe rainbow during shader compilation (zero overhead once done) and clean `CNF-KittyGasm` window caption.
+
+---
+
 # larp (Community Enhanced Fork)
 
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a

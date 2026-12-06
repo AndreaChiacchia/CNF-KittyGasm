@@ -1,0 +1,490 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+
+namespace CnfLauncher;
+
+public partial class MainWindow : Window
+{
+    private static readonly string CnfRoot = ResolveCnfRoot();
+
+    private static string ResolveCnfRoot()
+    {
+        var beside = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (File.Exists(Path.Combine(beside, "bin", "launch.ps1")))
+            return beside;
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CNF-Larp");
+    }
+    private static readonly string LaunchPs1 = Path.Combine(CnfRoot, "bin", "launch.ps1");
+    private static readonly string BuildTxt = Path.Combine(CnfRoot, "BUILD.txt");
+    private static readonly string PlayLog = Path.Combine(CnfRoot, "logs", "play.log");
+    private static readonly string TitleDataDir = Path.Combine(CnfRoot, "data", "7952987A");
+    private static readonly string SettingsIni = Path.Combine(TitleDataDir, "settings.ini");
+    private static readonly string MenuIni = Path.Combine(TitleDataDir, "menu_style.ini");
+    private static readonly string OptionsIni = Path.Combine(CnfRoot, "options.ini");
+
+    private bool _loading;
+    private bool _running;
+    private Storyboard? _clockTick;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += (_, _) =>
+        {
+            LoadFromDisk();
+            _clockTick = FindResource("KitCatClockTick") as Storyboard;
+            _clockTick?.Begin(this, isControllable: true);
+
+            var args = Environment.GetCommandLineArgs();
+            for (int i = 1; i < args.Length - 1; i++)
+            {
+                if (args[i] == "--verify-ui")
+                {
+                    VerifyAndScreenshot(args[i + 1]);
+                    Close();
+                    break;
+                }
+            }
+        };
+    }
+
+    private void VerifyAndScreenshot(string pngPath)
+    {
+        UpdateLayout();
+        var rtb = new RenderTargetBitmap((int)Width, (int)Height, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(RootCanvas);
+        Directory.CreateDirectory(Path.GetDirectoryName(pngPath)!);
+        using (var fs = File.Create(pngPath))
+        {
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(rtb));
+            enc.Save(fs);
+        }
+
+        // Verify hit-testing for Minimize, Close, Play, and Belly clipping
+        static string CheckHit(Visual root, FrameworkElement el)
+        {
+            var pt = el.TransformToAncestor(root).Transform(new Point(el.ActualWidth / 2, el.ActualHeight / 2));
+            var hit = VisualTreeHelper.HitTest(root, pt)?.VisualHit;
+            DependencyObject? cur = hit;
+            while (cur != null)
+            {
+                if (ReferenceEquals(cur, el)) return $"OK ({pt.X:0},{pt.Y:0})";
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return $"BLOCKED at ({pt.X:0},{pt.Y:0}) by {hit?.GetType().Name ?? "null"}";
+        }
+
+        var report = new StringBuilder();
+        report.AppendLine("MinimizeButton: " + CheckHit(RootCanvas, MinimizeButton));
+        report.AppendLine("CloseButton:    " + CheckHit(RootCanvas, CloseButton));
+        report.AppendLine("PlayButton:     " + CheckHit(RootCanvas, PlayButton));
+        report.AppendLine("DisplayModeBox: " + CheckHit(RootCanvas, DisplayModeBox));
+        report.AppendLine("MenuStyleBox:   " + CheckHit(RootCanvas, MenuStyleBox));
+        var playBottom = PlayButton.TransformToAncestor(RootCanvas).Transform(new Point(0, PlayButton.ActualHeight)).Y;
+        report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=798, belly inner bottom~762)");
+        File.WriteAllText(Path.ChangeExtension(pngPath, ".txt"), report.ToString());
+    }
+
+    private void DragZone_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            try { DragMove(); } catch { }
+        }
+    }
+
+    private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void LoadFromDisk()
+    {
+        _loading = true;
+        try
+        {
+            // Build info
+            if (File.Exists(BuildTxt))
+            {
+                var buildLine = File.ReadAllText(BuildTxt).Trim();
+                var idx = buildLine.IndexOf(" - bin\\", StringComparison.OrdinalIgnoreCase);
+                BuildInfoText.Text = idx > 0 ? buildLine[..idx] : buildLine;
+            }
+            else
+            {
+                BuildInfoText.Text = "CNF-KittyGasm (" + CnfRoot + ")";
+            }
+
+            // Game folder check
+            var opt = ParseIni(OptionsIni);
+            var gameDir = opt.TryGetValue("game_dir", out var gd) ? gd : "";
+            var gameExe = string.IsNullOrEmpty(gameDir) ? "" : Path.Combine(gameDir, "game_scarlett_master.exe");
+            var ok = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
+            GameStatusText.Text = ok ? "✓ Game Ready" : "✕ Game Not Found";
+            PlayButton.IsEnabled = ok && !_running;
+
+            // Read launch.ps1 env vars
+            var launchText = File.Exists(LaunchPs1) ? File.ReadAllText(LaunchPs1) : "";
+            var displayMode = ReadPsEnv(launchText, "LARP_DISPLAY_MODE") ?? "borderless";
+            var controls = ReadPsEnv(launchText, "LARP_CONTROLS") ?? "controller";
+            var skipIntro = (ReadPsEnv(launchText, "LARP_SKIP_INTRO") ?? "1") == "1";
+
+            SelectTag(DisplayModeBox, displayMode, "borderless");
+            SelectTag(ControlsBox, controls, "controller");
+            SkipIntroCheck.IsChecked = skipIntro;
+
+            // Read settings.ini
+            var s = ParseIni(SettingsIni);
+            SelectTag(ResolutionBox, Get(s, "resolution", "2560x1440"), "2560x1440");
+            SelectTag(FrameRateBox, Get(s, "frame_rate", "40"), "40");
+
+            var upscaler = Get(s, "upscaler", "fsr").ToLowerInvariant();
+            var upMode = Get(s, "upscaler_mode", "native").ToLowerInvariant();
+            var scaleMode = Get(s, "scaling_mode", "1/1").ToLowerInvariant();
+            var upscalerTag = upscaler == "fsr"
+                ? "fsr:" + upMode
+                : (scaleMode == "1/1" ? "off:1/1" : "off:2/3");
+            SelectTag(UpscalerBox, upscalerTag, "fsr:native");
+
+            var fg = Get(s, "frame_generation", "off").ToLowerInvariant();
+            SelectTag(FrameGenBox, fg == "2x" ? "fsr2x" : "off", "off");
+            UpdateFrameGenEnabled();
+
+            var exp = Get(s, "exposure", "default");
+            if (exp == "0" || exp == "0.0") exp = "default";
+            SelectTag(ExposureBox, exp, "default");
+
+            var refl = Get(s, "reflection_quality", "default").ToLowerInvariant();
+            var wtess = Get(s, "water_tessellation_quality", "default").ToLowerInvariant();
+            var waterTag = (refl == "ultra" || wtess == "ultra") ? "ultra"
+                : (refl == "high" || wtess == "high") ? "high"
+                : "default";
+            SelectTag(WaterPresetBox, waterTag, "high");
+
+            var mipBias = Get(s, "manual_mip_bias", "-0.5");
+            SharpTexCheck.IsChecked = mipBias.StartsWith("-", StringComparison.Ordinal);
+            MotionBlurCheck.IsChecked = Get(s, "motion_blur", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+
+            // Console & menu.ini
+            var menu = ParseIni(MenuIni);
+            SelectTag(ConsoleBox, Get(menu, "console", "series-x"), "series-x");
+            SelectTag(MenuStyleBox, Get(menu, "style", "classic"), "classic");
+
+            StatusText.Text = "Settings loaded from " + SettingsIni;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private void UpscalerBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_loading) UpdateFrameGenEnabled();
+    }
+
+    private void UpdateFrameGenEnabled()
+    {
+        var tag = SelectedTag(UpscalerBox);
+        var isOff = tag.StartsWith("off:", StringComparison.OrdinalIgnoreCase);
+        FrameGenBox.IsEnabled = !isOff;
+        if (isOff) SelectTag(FrameGenBox, "off", "off");
+    }
+
+    private void SaveToDisk()
+    {
+        var utf8 = new UTF8Encoding(false);
+
+        // 1. Update launch.ps1
+        if (File.Exists(LaunchPs1))
+        {
+            var text = File.ReadAllText(LaunchPs1);
+            text = SetPsEnv(text, "LARP_DISPLAY_MODE", SelectedTag(DisplayModeBox));
+            text = SetPsEnv(text, "LARP_CONTROLS", SelectedTag(ControlsBox));
+            text = SetPsEnv(text, "LARP_SKIP_INTRO", SkipIntroCheck.IsChecked == true ? "1" : "0");
+            File.WriteAllText(LaunchPs1, text, utf8);
+        }
+
+        // 2. Update settings.ini (preserving comments and untouched options)
+        Directory.CreateDirectory(TitleDataDir);
+        var ini = File.Exists(SettingsIni) ? File.ReadAllText(SettingsIni) : "";
+        ini = SetIniValue(ini, "picture", "resolution", SelectedTag(ResolutionBox));
+        ini = SetIniValue(ini, "picture", "frame_rate", SelectedTag(FrameRateBox));
+
+        var upTag = SelectedTag(UpscalerBox);
+        if (upTag.StartsWith("fsr:", StringComparison.OrdinalIgnoreCase))
+        {
+            var mode = upTag["fsr:".Length..];
+            ini = SetIniValue(ini, "picture", "upscaler", "fsr");
+            ini = SetIniValue(ini, "picture", "upscaler_mode", mode);
+            ini = SetIniValue(ini, "picture", "taa", "default");
+        }
+        else
+        {
+            var scale = upTag.Contains(':') ? upTag[(upTag.IndexOf(':') + 1)..] : "1/1";
+            ini = SetIniValue(ini, "picture", "upscaler", "off");
+            ini = SetIniValue(ini, "picture", "scaling_mode", scale);
+            ini = SetIniValue(ini, "picture", "taa", "1");
+        }
+
+        var fgTag = SelectedTag(FrameGenBox);
+        if (fgTag == "fsr2x" && !upTag.StartsWith("off:", StringComparison.OrdinalIgnoreCase))
+        {
+            ini = SetIniValue(ini, "picture", "frame_generation", "2x");
+            ini = SetIniValue(ini, "picture", "frame_generator", "fsr");
+        }
+        else
+        {
+            ini = SetIniValue(ini, "picture", "frame_generation", "off");
+            ini = SetIniValue(ini, "picture", "frame_generator", "default");
+        }
+
+        ini = SetIniValue(ini, "picture", "exposure", SelectedTag(ExposureBox));
+        ini = SetIniValue(ini, "picture", "motion_blur", MotionBlurCheck.IsChecked == true ? "on" : "off");
+        ini = SetIniValue(ini, "untested", "manual_mip_bias", SharpTexCheck.IsChecked == true ? "-0.5" : "default");
+
+        var water = SelectedTag(WaterPresetBox);
+        if (water == "high")
+        {
+            ini = SetIniValue(ini, "untested", "reflection_quality", "high");
+            ini = SetIniValue(ini, "untested", "water_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_lighting_quality", "high");
+            ini = SetIniValue(ini, "untested", "water_simulation_quality", "high");
+            ini = SetIniValue(ini, "untested", "water_surface_wave_sim_quality", "high");
+            ini = SetIniValue(ini, "untested", "water_tessellation_quality", "high");
+            ini = SetIniValue(ini, "untested", "water_reflection_ssr", "on");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_x", "1024");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_y", "512");
+        }
+        else if (water == "ultra")
+        {
+            ini = SetIniValue(ini, "untested", "reflection_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_lighting_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_simulation_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_surface_wave_sim_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_tessellation_quality", "ultra");
+            ini = SetIniValue(ini, "untested", "water_reflection_ssr", "on");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_x", "2048");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_y", "1024");
+        }
+        else
+        {
+            ini = SetIniValue(ini, "untested", "reflection_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_lighting_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_simulation_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_surface_wave_sim_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_tessellation_quality", "default");
+            ini = SetIniValue(ini, "untested", "water_reflection_ssr", "default");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_x", "default");
+            ini = SetIniValue(ini, "untested", "water_reflection_res_y", "default");
+        }
+
+        var tmp = SettingsIni + ".new";
+        File.WriteAllText(tmp, ini, utf8);
+        File.Move(tmp, SettingsIni, overwrite: true);
+
+        // 3. Update menu.ini (style + console; remove display_mode so launch.ps1 wins)
+        var menu = ParseIni(MenuIni);
+        menu["style"] = SelectedTag(MenuStyleBox);
+        menu["console"] = SelectedTag(ConsoleBox);
+        menu.Remove("display_mode");
+        var sb = new StringBuilder();
+        foreach (var kv in menu.OrderBy(k => k.Key, StringComparer.Ordinal))
+            sb.Append(kv.Key).Append(" = ").Append(kv.Value).Append('\n');
+        File.WriteAllText(MenuIni, sb.ToString(), utf8);
+    }
+
+    private async void PlayButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_running) return;
+        try
+        {
+            SaveToDisk();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Could not save settings: " + ex.Message, "CNF-KittyGasm", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        _running = true;
+        PlayButton.IsEnabled = false;
+        PlayButton.Content = "Running GTA VI…";
+        StatusText.Text = "Game is running. Press F10 in-game for settings, Restart game, or Quit game.";
+
+        var isSeriesS = SelectedTag(ConsoleBox) == "series-s";
+        var keepIntro = SkipIntroCheck.IsChecked != true;
+        var psArgs = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{LaunchPs1}\""
+            + (isSeriesS ? " -SeriesS" : "")
+            + (keepIntro ? " -Intro" : "");
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
+                Arguments = psArgs,
+                WorkingDirectory = CnfRoot,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            _clockTick?.Pause(this);
+            WindowState = WindowState.Minimized;
+
+            using var proc = Process.Start(psi);
+            if (proc != null)
+            {
+                await proc.WaitForExitAsync();
+            }
+
+            // If the user triggered F10 -> Restart, a newly spawned larp.exe may still be running.
+            await Task.Delay(1200);
+            while (Process.GetProcessesByName("larp").Length > 0)
+            {
+                await Task.Delay(1500);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Failed to launch CNF-KittyGasm: " + ex.Message, "CNF-KittyGasm", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _running = false;
+            PlayButton.Content = "▶   Play GTA VI";
+            LoadFromDisk();
+            WindowState = WindowState.Normal;
+            Activate();
+            _clockTick?.Resume(this);
+            StatusText.Text = "Game exited. Ready to launch again.";
+        }
+    }
+
+    private void OpenLog_Click(object sender, RoutedEventArgs e)
+    {
+        var target = File.Exists(PlayLog) ? PlayLog : Path.Combine(CnfRoot, "logs");
+        if (File.Exists(target) || Directory.Exists(target))
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+    }
+
+    private void OpenSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (File.Exists(SettingsIni))
+            Process.Start(new ProcessStartInfo(SettingsIni) { UseShellExecute = true });
+    }
+
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    // --- Helpers ---
+
+    private static string SelectedTag(ComboBox box) =>
+        (box.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
+
+    private static void SelectTag(ComboBox box, string value, string fallback)
+    {
+        for (int i = 0; i < box.Items.Count; i++)
+        {
+            if (box.Items[i] is ComboBoxItem item && string.Equals(item.Tag as string, value, StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+        for (int i = 0; i < box.Items.Count; i++)
+        {
+            if (box.Items[i] is ComboBoxItem item && string.Equals(item.Tag as string, fallback, StringComparison.OrdinalIgnoreCase))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+        if (box.Items.Count > 0) box.SelectedIndex = 0;
+    }
+
+    private static string Get(Dictionary<string, string> map, string key, string fallback) =>
+        map.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : fallback;
+
+    private static Dictionary<string, string> ParseIni(string path)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path)) return map;
+        foreach (var raw in File.ReadAllLines(path))
+        {
+            var t = raw.Trim();
+            if (t.Length == 0 || t[0] is ';' or '#' or '[') continue;
+            var eq = t.IndexOf('=');
+            if (eq <= 0) continue;
+            var val = t[(eq + 1)..].Split(';', '#')[0].Trim();
+            map[t[..eq].Trim()] = val;
+        }
+        return map;
+    }
+
+    private static string SetIniValue(string text, string section, string key, string value)
+    {
+        var nl = text.Contains("\r\n", StringComparison.Ordinal) || text.Length == 0 ? "\r\n" : "\n";
+        var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        var line = $"{key} = {value}";
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var t = lines[i].Trim();
+            if (t.Length == 0 || t[0] is ';' or '#' or '[') continue;
+            var eq = t.IndexOf('=');
+            if (eq > 0 && string.Equals(t[..eq].Trim(), key, StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = line;
+                return string.Join(nl, lines);
+            }
+        }
+        var header = "[" + section + "]";
+        var h = lines.FindIndex(l => string.Equals(l.Trim(), header, StringComparison.OrdinalIgnoreCase));
+        if (h < 0)
+        {
+            if (lines.Count > 0 && lines[^1].Length > 0) lines.Add("");
+            lines.Add(header);
+            lines.Add(line);
+        }
+        else
+        {
+            var next = h + 1;
+            while (next < lines.Count && !lines[next].Trim().StartsWith('[')) next++;
+            var at = next;
+            while (at > h + 1 && lines[at - 1].Trim().Length == 0) at--;
+            lines.Insert(at, line);
+        }
+        return string.Join(nl, lines);
+    }
+
+    private static string? ReadPsEnv(string text, string varName)
+    {
+        var m = Regex.Match(text, $@"^\s*\$env:{Regex.Escape(varName)}\s*=\s*['""]([^'""]*)['""]", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    private static string SetPsEnv(string text, string varName, string value)
+    {
+        var pattern = $@"^(\s*\$env:{Regex.Escape(varName)}\s*=\s*)['""][^'""]*['""]";
+        if (Regex.IsMatch(text, pattern, RegexOptions.Multiline | RegexOptions.IgnoreCase))
+        {
+            return Regex.Replace(text, pattern, $"$1'{value}'", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        }
+        var nl = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        const string anchor = "$env:LARP_FSR_PATH = Join-Path $bin 'fsr'";
+        if (text.Contains(anchor, StringComparison.Ordinal))
+        {
+            return text.Replace(anchor, anchor + nl + $"$env:{varName} = '{value}'");
+        }
+        return text + nl + $"$env:{varName} = '{value}'";
+    }
+}
