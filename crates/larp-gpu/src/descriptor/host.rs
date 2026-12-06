@@ -1268,10 +1268,8 @@ impl HostHeap {
     /// Whether host slot `index` currently has a non-null made view recorded.
     pub(crate) fn is_made(&self, index: u32) -> bool {
         self.made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
-            .is_some_and(|&key| key != 0)
+            .is_some_and(|key| key.load(std::sync::atomic::Ordering::Relaxed) != 0)
     }
 
     /// Whether title slot `index` is currently registered as a buffer slot.

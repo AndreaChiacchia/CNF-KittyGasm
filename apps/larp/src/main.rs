@@ -345,7 +345,7 @@ fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+mod translate_cli_tests {
     use super::*;
 
     #[test]

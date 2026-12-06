@@ -32,6 +32,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+/// Highest byte end Microsoft's element-based `CreateShaderResourceView` accepts
+/// (measured on D3D12Core 10.0.26100.9278 and Agility SDK 1.620.2).
+const LIMIT: u64 = 0xFFFF_FFC0;
+
 /// `ID3D12Device15`.
 const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 /// `D3D12_FEATURE_D3D12_OPTIONS22`.
