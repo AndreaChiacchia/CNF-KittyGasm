@@ -91,8 +91,10 @@ public partial class MainWindow : Window
         report.AppendLine("PlayButton:     " + CheckHit(RootCanvas, PlayButton));
         report.AppendLine("DisplayModeBox: " + CheckHit(RootCanvas, DisplayModeBox));
         report.AppendLine("MenuStyleBox:   " + CheckHit(RootCanvas, MenuStyleBox));
+        report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
+        report.AppendLine("AntiLagBox:     " + CheckHit(RootCanvas, AntiLagBox));
         var playBottom = PlayButton.TransformToAncestor(RootCanvas).Transform(new Point(0, PlayButton.ActualHeight)).Y;
-        report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=798, belly inner bottom~762)");
+        report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=852, belly inner bottom~816)");
         File.WriteAllText(Path.ChangeExtension(pngPath, ".txt"), report.ToString());
     }
 
@@ -136,10 +138,14 @@ public partial class MainWindow : Window
             var displayMode = ReadPsEnv(launchText, "LARP_DISPLAY_MODE") ?? "borderless";
             var controls = ReadPsEnv(launchText, "LARP_CONTROLS") ?? "auto";
             var skipIntro = (ReadPsEnv(launchText, "LARP_SKIP_INTRO") ?? "1") == "1";
+            var dsWorkersRaw = ReadPsEnv(launchText, "LARP_DSTORAGE_WORKERS");
+            var antiLag = ReadPsEnv(launchText, "LARP_ANTILAG2") ?? "0";
 
             SelectTag(DisplayModeBox, displayMode, "borderless");
             SelectTag(ControlsBox, controls, "auto");
             SkipIntroCheck.IsChecked = skipIntro;
+            SelectTag(StreamingBox, InferStreamingTag(dsWorkersRaw), "auto");
+            SelectTag(AntiLagBox, antiLag == "1" ? "1" : "0", "0");
 
             // Read settings.ini (safe console-stock fallbacks when keys are unset)
             var s = ParseIni(SettingsIni);
@@ -210,6 +216,10 @@ public partial class MainWindow : Window
             text = SetPsEnv(text, "LARP_DISPLAY_MODE", SelectedTag(DisplayModeBox));
             text = SetPsEnv(text, "LARP_CONTROLS", SelectedTag(ControlsBox));
             text = SetPsEnv(text, "LARP_SKIP_INTRO", SkipIntroCheck.IsChecked == true ? "1" : "0");
+            var (dsWorkers, dsPrio) = ResolveStreamingPreset(SelectedTag(StreamingBox));
+            text = SetPsEnv(text, "LARP_DSTORAGE_WORKERS", dsWorkers);
+            text = SetPsEnv(text, "LARP_DSTORAGE_PRIORITY", dsPrio);
+            text = SetPsEnv(text, "LARP_ANTILAG2", SelectedTag(AntiLagBox) == "1" ? "1" : "0");
             File.WriteAllText(LaunchPs1, text, utf8);
         }
 
@@ -387,6 +397,30 @@ public partial class MainWindow : Window
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
     // --- Helpers ---
+
+    private static string InferStreamingTag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            return "auto";
+        if (!int.TryParse(raw.Trim(), out var n)) return "auto";
+        if (n <= 2) return "low";
+        var half = Math.Clamp(Environment.ProcessorCount / 2, 4, 12);
+        var auto = Math.Clamp(Environment.ProcessorCount / 4, 2, 8);
+        if (n == auto) return "auto";
+        return n <= half ? "high" : "max";
+    }
+
+    private static (string workers, string priority) ResolveStreamingPreset(string tag)
+    {
+        var cpus = Environment.ProcessorCount;
+        return tag switch
+        {
+            "low" => ("2", "-1"),
+            "high" => (Math.Clamp(cpus / 2, 4, 12).ToString(), "-1"),
+            "max" => (Math.Max(2, cpus - 2).ToString(), "0"),
+            _ => ("auto", "-1"),
+        };
+    }
 
     private static string SelectedTag(ComboBox box) =>
         (box.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
