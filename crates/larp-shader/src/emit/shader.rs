@@ -38,6 +38,12 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// Sentinel written into [`SLOT_STRIDES`] (`t255`) for a constant buffer view
+/// (`View::Constant`), distinguishing a genuine CBV from a non-buffer / null /
+/// texture slot (`0`) in shaders that index `ResourceHeap`. Fits within
+/// [`VIEW_STRIDE_BITS`] so `slot_stride()`'s mask preserves it without setting
+/// [`VIEW_INTEGER`] or [`VIEW_SIGNED`].
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
