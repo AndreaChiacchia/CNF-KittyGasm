@@ -951,6 +951,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        // Reads and inflates are background work beside the
+                        // title's threads: on a hybrid host these workers
+                        // run on the lesser cores.
+                        larp_core::placement::pin_current_thread_to_lesser_cores();
                         // Set before any work: the worker takes the priority
                         // the switch names for the whole of its life.
                         #[cfg(windows)]

@@ -1950,6 +1950,9 @@ fn spawn_worker_slot(hold_limit: Option<(usize, usize)>) -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
+        // Compiles are background work beside the title's threads: on a hybrid
+        // host these workers run on the lesser cores (priority below unchanged).
+        larp_core::placement::pin_current_thread_to_lesser_cores();
         let mut raised: Option<bool> = None;
         loop {
             if let Some((index, steady)) = hold_limit
