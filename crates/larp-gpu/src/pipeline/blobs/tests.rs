@@ -319,3 +319,30 @@ fn legacy_windows_blob_the_host_accepts_is_kept_in_the_scoped_folder() {
         "the legacy folder is never written"
     );
 }
+
+#[test]
+fn queue_budget_applies_backpressure_and_allows_single_oversized_entry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let budget = Arc::new(QueueBudget::new(1024));
+    // Single entry larger than budget succeeds when queue is empty.
+    budget.acquire(2048);
+    budget.release(2048);
+
+    // Fill 700 bytes; acquiring another 600 must block until 700 is released.
+    budget.acquire(700);
+    let acquired = Arc::new(AtomicBool::new(false));
+    let b2 = budget.clone();
+    let a2 = acquired.clone();
+    let handle = std::thread::spawn(move || {
+        b2.acquire(600);
+        a2.store(true, Ordering::Release);
+        b2.release(600);
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!acquired.load(Ordering::Acquire));
+    budget.release(700);
+    handle.join().unwrap();
+    assert!(acquired.load(Ordering::Acquire));
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
