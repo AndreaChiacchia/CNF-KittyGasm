@@ -77,7 +77,7 @@ use windows::core::Interface;
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+const IDLE_US: u64 = 500_000;
 
 /// Minimum interval between batched idle-unmap flushes, in microseconds.
 /// Batching turns trickling 64 KiB unmaps (each of which forces a full

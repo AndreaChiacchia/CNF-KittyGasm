@@ -984,7 +984,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
@@ -1187,6 +1187,29 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+/// Lock-free mirror of [`LIVE`]'s `BOTTOMS` generation (0 when empty).
+static LIVE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Drops the cached [`LIVE`] bottom-level snapshot once unloaded/modified
+/// bottom levels invalidate it (`BOTTOMS` advances) and GPU submissions finish.
+pub(crate) fn prune_live() {
+    let made_at = LIVE_AT.load(Ordering::Relaxed);
+    if made_at == 0 || made_at == BOTTOMS.load(Ordering::Relaxed) {
+        return;
+    }
+    let stale = {
+        let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_some_and(|(at, _)| *at != BOTTOMS.load(Ordering::Relaxed)) {
+            LIVE_AT.store(0, Ordering::Relaxed);
+            kept.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, live)) = stale {
+        crate::host::retire(live);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here in one pass (deduplicating buffers before COM AddRef).
@@ -1249,6 +1272,7 @@ fn live() -> Arc<Live> {
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
+    LIVE_AT.store(at, Ordering::Relaxed);
     live
 }
 
@@ -1316,13 +1340,44 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // Only top levels live in `HEAP_SLOTS.built`; skip locking `HEAP_SLOTS` when ending a
-    // bottom level.
+    // Only top levels live in `HEAP_SLOTS`; skip locking `HEAP_SLOTS` when ending a
+    // bottom level, and unlink `Shown` from `by_handle` immediately so freed TLAS
+    // buffers and bottom-level holds drop instead of leaking.
     let is_top = gone.as_ref().is_none_or(|s| s.top);
+    let mut retired: Vec<Shown> = Vec::new();
+    let mut handles: Vec<u64> = Vec::new();
     if is_top
-        && let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at))
+        && let Some(s) = heap_slots().as_mut()
     {
+        if let Some(old) = s.built.remove(&at) {
+            retired.push(old);
+        }
+        for (&h, (title, now)) in &mut s.by_handle {
+            if *title == at {
+                if let Some(old) = now.take() {
+                    retired.push(old);
+                }
+                handles.push(h);
+            }
+        }
+    }
+    for old in retired {
         crate::host::retire(old);
+    }
+    if !handles.is_empty() {
+        let stale: Vec<u64> = handles
+            .into_iter()
+            .filter(|&h| crate::descriptor::structure_view_at(h) != Some(at))
+            .collect();
+        if !stale.is_empty()
+            && let Some(s) = heap_slots().as_mut()
+        {
+            for h in stale {
+                if s.by_handle.get(&h).is_some_and(|(t, now)| *t == at && now.is_none()) {
+                    s.by_handle.remove(&h);
+                }
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     {

@@ -441,6 +441,7 @@ impl Memory {
         self.empty_batch(&c.pages, n as u32 + 1);
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
+        self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -725,4 +726,24 @@ pub(crate) fn ready(
         list.keep(&faults);
     }
     Some(Ready { directory: directory_gpu, faults: faults_gpu, base })
+}
+
+/// Evicts numbered copies that have not been named in the last [`IDLE_FRAMES`]
+/// frames so their backing 4 MiB buffers and heap slot references can be released.
+pub(crate) fn sweep_idle() {
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let now = crate::frame::current();
+    m.now = now;
+    let idle: Vec<usize> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter_map(|(n, c)| c.as_ref().filter(|c| c.used.get() + IDLE_FRAMES <= now).map(|_| n))
+        .collect();
+    for n in idle {
+        m.give_back(n);
+    }
 }
