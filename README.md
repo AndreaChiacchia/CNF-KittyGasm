@@ -1,6 +1,9 @@
-# CNF-KittyGasm (`v1.0.3`)
+# CNF-KittyGasm (`v1.0.3`) — AMD-Prioritized Edition
 
-An AMD-tuned fork of [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later) with a custom pre-play WPF launcher (with built-in GitHub update checking & one-click updater), in-game `F10` Restart & Quit, an updated shader loading bar, live window title-bar telemetry, and a curated stack of AMD shader/RT, GPU, memory, streaming, audio, and input improvements.
+> [!IMPORTANT]
+> **AMD-Prioritized Release:** This fork is built, tuned, and prioritized specifically for **AMD Radeon GPUs (RDNA 2 / RDNA 3 / RDNA 4 — RX 6000, RX 7000, RX 9000 series)**, including AMD shader/RT fast paths, `amdxc64` & RDNA 4 crash fixes, FSR 4 / FSR 3.1, and AMD Anti-Lag 2. NVIDIA GPUs can still run it (via bundled FSR 3.1 or optional DLSS DLLs), though NVIDIA-only features like Ada/Blackwell MFG Unlocker are maintained upstream in [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp).
+
+An AMD-prioritized fork of [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later) with a custom pre-play WPF launcher (with built-in GitHub update checking, one-click updater, hardware/monitor auto-configure, and guided bug reporting), in-game `F10` Restart & Quit, an updated shader loading bar, live window title-bar telemetry, and a curated stack of AMD shader/RT, GPU, memory, streaming, audio, and input improvements.
 
 **This repository contains no game files, code, or assets.** You must supply your own legally owned copy of the title. All upstream credits belong to [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp), [VIctory](https://github.com/Marvisak/VIctory), and the community contributors.
 
