@@ -372,27 +372,60 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
-/// Records an enhanced discard transition (`LAYOUT_UNDEFINED -> layout`) on
+/// Builds enhanced discard transitions (`LAYOUT_UNDEFINED -> layout`) for `resource`
+/// over each `(subresource_range, layout)` pair, skipping `LAYOUT_UNDEFINED` entries.
+fn discard_texture_barriers(resource: *mut core::ffi::c_void, subs: &[([u32; 6], u32)]) -> Vec<Texture> {
+    subs.iter()
+        .filter(|&&(_, layout)| layout != LAYOUT_UNDEFINED)
+        .map(|&(sub, layout)| Texture {
+            sync: [SYNC_NONE, SYNC_ALL],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_UNDEFINED, layout],
+            resource,
+            sub,
+            flags: 0,
+        })
+        .collect()
+}
+
+/// Records enhanced discard transitions (`LAYOUT_UNDEFINED -> layout`) on
 /// `texture` for `list`, dropping prior contents cleanly across any layout.
-pub(crate) fn discard_texture(
+pub(crate) fn discard_textures_with_layouts(
     list: &crate::host::HostList,
     texture: &ID3D12Resource,
-    sub: [u32; 6],
-    layout: u32,
+    subs: &[([u32; 6], u32)],
 ) {
     use windows::core::Interface;
-    if layout == LAYOUT_UNDEFINED {
-        return;
+    let barriers = discard_texture_barriers(texture.as_raw(), subs);
+    if !barriers.is_empty() {
+        record(&list.list7, &[], &barriers);
     }
-    let barrier = Texture {
-        sync: [SYNC_NONE, SYNC_ALL],
-        access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
-        layout: [LAYOUT_UNDEFINED, layout],
-        resource: texture.as_raw(),
-        sub,
-        flags: 0,
-    };
-    record(&list.list7, &[], &[barrier]);
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+
+    #[test]
+    fn discard_texture_barriers_skips_undefined_and_emits_subresource_ranges() {
+        let dummy = 0x1234usize as *mut core::ffi::c_void;
+        assert!(discard_texture_barriers(dummy, &[([u32::MAX, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED)]).is_empty());
+        let barriers = discard_texture_barriers(
+            dummy,
+            &[
+                ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_DEPTH_STENCIL_READ),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED),
+            ],
+        );
+        assert_eq!(barriers.len(), 2);
+        assert_eq!(barriers[0].layout, [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(barriers[0].access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]);
+        assert_eq!(barriers[0].sync, [SYNC_NONE, SYNC_ALL]);
+        assert_eq!(barriers[0].sub, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(barriers[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_READ]);
+        assert_eq!(barriers[1].sub, [2, 0, 0, 0, 0, 0]);
+    }
 }
 
 /// The barriers that take the whole of a depth texture from the common
