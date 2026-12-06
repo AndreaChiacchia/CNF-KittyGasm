@@ -288,7 +288,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -599,6 +599,33 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
+/// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside `larp.exe` if present:
+/// NGX looks for its models there after the program's own folder.
+pub(crate) fn model_folder() -> Option<String> {
+    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("dlss")))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string())
+    })
+}
+
+/// The folder a variable of the value `value` names: none where it is not
+/// set, empty or blank.
+fn folder_of(value: Option<String>) -> Option<String> {
+    value.filter(|folder| !folder.trim().is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
+    for value in [None, Some(""), Some("  "), Some("\t")] {
+        assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
+    }
+    let named = Some(r"C:\Larp\bin\dlss".to_owned());
+    assert_eq!(folder_of(named.clone()), named);
+}
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
 unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
@@ -691,8 +718,8 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
+    let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
