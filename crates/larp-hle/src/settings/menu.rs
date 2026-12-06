@@ -76,6 +76,7 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    Profile,
     Enabled,
     Sensitivity,
     InvertY,
@@ -88,6 +89,7 @@ enum ControlRow {
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
@@ -569,7 +571,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -577,6 +579,10 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::Profile => mouse::Profile::ALL
+            .iter()
+            .position(|&p| p == mouse::profile())
+            .unwrap_or(0),
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
@@ -598,6 +604,9 @@ fn control_on_off(idx: usize) -> &'static str {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
+            .label()
+            .to_owned(),
         ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
             control_on_off(idx).to_owned()
         }
@@ -625,6 +634,25 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     // The note is localized; the log line stays English.
     let res = match row {
+        ControlRow::Profile => {
+            let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
+            if p == mouse::profile() {
+                return;
+            }
+            mouse::set_profile(p).map(|path| {
+                let msg = format!(
+                    "Controls profile -> {} ({}){}",
+                    p.label(),
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    if p == mouse::Profile::Custom {
+                        ": bindings kept."
+                    } else {
+                        ": all bindings replaced."
+                    }
+                );
+                (msg.clone(), msg)
+            })
+        }
         ControlRow::Enabled => {
             let on = idx != 0;
             mouse::set_live_enabled(on).map(|p| {
@@ -980,6 +1008,12 @@ fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) 
     };
     let text = |key| larp_core::i18n::text(key).to_owned();
     match item {
+        ControlRow::Profile => (
+            "Controls profile".to_owned(),
+            mouse::profile().label().to_owned(),
+            "controls.tag.action",
+            "GTA 6 = the built-in layout, GTA 5 = the GTA V PC layout. Picking one replaces every binding; changing even one binding turns it into Custom.".to_owned(),
+        ),
         ControlRow::Enabled => (
             text("controls.mouse_keyboard.label"),
             on_off(mouse::live_enabled()),
