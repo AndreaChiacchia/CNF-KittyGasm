@@ -37,6 +37,7 @@ public partial class MainWindow : Window
     private bool _updating;
     private int? _lastCrashExitCode;
     private ReleaseInfo? _availableUpdate;
+    private HardwareProfile? _hardware;
     private Storyboard? _clockTick;
 
     public MainWindow()
@@ -44,6 +45,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         Loaded += (_, _) =>
         {
+            _hardware = HardwareAdvisor.Detect();
+            ApplyHardwareLabels(_hardware);
+            var hadSettingsBefore = File.Exists(SettingsIni);
             LoadFromDisk();
             _clockTick = FindResource("KitCatClockTick") as Storyboard;
             _clockTick?.Begin(this, isControllable: true);
@@ -72,9 +76,20 @@ public partial class MainWindow : Window
                     });
                     break;
                 }
+                if (args[i] == "--test-hw")
+                {
+                    verifyUi = true;
+                    RunHardwareSelfTest(args[i + 1]);
+                    Close();
+                    break;
+                }
             }
             if (!verifyUi)
             {
+                if (!hadSettingsBefore && _hardware != null)
+                {
+                    Dispatcher.BeginInvoke(() => PromptAutoConfigure(isFirstRun: true));
+                }
                 _ = CheckForUpdatesAsync(silent: true);
             }
         };
@@ -110,6 +125,7 @@ public partial class MainWindow : Window
         var report = new StringBuilder();
         report.AppendLine("MinimizeButton: " + CheckHit(RootCanvas, MinimizeButton));
         report.AppendLine("CloseButton:    " + CheckHit(RootCanvas, CloseButton));
+        report.AppendLine("AutoConfigBtn:  " + CheckHit(RootCanvas, AutoConfigButton));
         report.AppendLine("PlayButton:     " + CheckHit(RootCanvas, PlayButton));
         report.AppendLine("UpdateButton:   " + CheckHit(RootCanvas, UpdateButton));
         report.AppendLine("BugButton:      " + CheckHit(RootCanvas, BugButton));
@@ -137,16 +153,25 @@ public partial class MainWindow : Window
         _loading = true;
         try
         {
-            // Build info
+            // Build info + compact detected hardware tag
+            string buildLabel;
             if (File.Exists(BuildTxt))
             {
                 var buildLine = File.ReadAllText(BuildTxt).Trim();
                 var idx = buildLine.IndexOf(" - bin\\", StringComparison.OrdinalIgnoreCase);
-                BuildInfoText.Text = idx > 0 ? buildLine[..idx] : buildLine;
+                buildLabel = idx > 0 ? buildLine[..idx] : buildLine;
             }
             else
             {
-                BuildInfoText.Text = "CNF-KittyGasm (" + CnfRoot + ")";
+                buildLabel = "CNF-KittyGasm";
+            }
+            if (_hardware != null && _hardware.VramGiB >= 1.0)
+            {
+                BuildInfoText.Text = $"{buildLabel}  •  {_hardware.ShortGpuLabel()}  •  {_hardware.DisplayWidth}×{_hardware.DisplayHeight}";
+            }
+            else
+            {
+                BuildInfoText.Text = buildLabel;
             }
 
             // Game folder check
@@ -179,10 +204,11 @@ public partial class MainWindow : Window
             var upscaler = Get(s, "upscaler", "fsr").ToLowerInvariant();
             var upMode = Get(s, "upscaler_mode", "quality").ToLowerInvariant();
             var scaleMode = Get(s, "scaling_mode", "2/3").ToLowerInvariant();
-            var upscalerTag = upscaler == "fsr"
-                ? "fsr:" + upMode
+            var activePrefix = (_hardware?.Vendor == GpuVendor.Nvidia && HardwareAdvisor.HasDlssDll(CnfRoot)) ? "dlss" : "fsr";
+            var upscalerTag = (upscaler == "fsr" || upscaler == "dlss")
+                ? activePrefix + ":" + upMode
                 : (scaleMode == "1/1" ? "off:1/1" : "off:2/3");
-            SelectTag(UpscalerBox, upscalerTag, "fsr:quality");
+            SelectTag(UpscalerBox, upscalerTag, activePrefix + ":quality");
 
             var fg = Get(s, "frame_generation", "off").ToLowerInvariant();
             SelectTag(FrameGenBox, fg == "2x" ? "fsr2x" : "off", "off");
@@ -208,7 +234,19 @@ public partial class MainWindow : Window
             SelectTag(ConsoleBox, Get(menu, "console", "series-x"), "series-x");
             SelectTag(MenuStyleBox, Get(menu, "style", "classic"), "classic");
 
-            StatusText.Text = "Settings loaded from " + SettingsIni;
+            var resWarn = _hardware != null
+                ? HardwareAdvisor.CheckResolutionWarning(_hardware, SelectedTag(ResolutionBox))
+                : null;
+            if (!string.IsNullOrEmpty(resWarn))
+            {
+                StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+                StatusText.Text = resWarn;
+            }
+            else
+            {
+                StatusText.Foreground = (Brush)FindResource("TextMuted");
+                StatusText.Text = "Settings loaded from " + SettingsIni;
+            }
         }
         finally
         {
@@ -254,10 +292,13 @@ public partial class MainWindow : Window
         ini = SetIniValue(ini, "picture", "frame_rate", SelectedTag(FrameRateBox));
 
         var upTag = SelectedTag(UpscalerBox);
-        if (upTag.StartsWith("fsr:", StringComparison.OrdinalIgnoreCase))
+        if (upTag.StartsWith("fsr:", StringComparison.OrdinalIgnoreCase)
+            || upTag.StartsWith("dlss:", StringComparison.OrdinalIgnoreCase))
         {
-            var mode = upTag["fsr:".Length..];
-            ini = SetIniValue(ini, "picture", "upscaler", "fsr");
+            var colon = upTag.IndexOf(':');
+            var engine = upTag[..colon].ToLowerInvariant();
+            var mode = upTag[(colon + 1)..];
+            ini = SetIniValue(ini, "picture", "upscaler", engine);
             ini = SetIniValue(ini, "picture", "upscaler_mode", mode);
             ini = SetIniValue(ini, "picture", "taa", "default");
         }
@@ -356,6 +397,7 @@ public partial class MainWindow : Window
         PlayButton.IsEnabled = false;
         UpdateButton.IsEnabled = false;
         BugButton.IsEnabled = false;
+        AutoConfigButton.IsEnabled = false;
         PlayButton.Content = "Running GTA VI…";
         StatusText.Foreground = (Brush)FindResource("TextMuted");
         StatusText.Text = "Game is running. Press F10 in-game for settings, Restart game, or Quit game.";
@@ -412,6 +454,7 @@ public partial class MainWindow : Window
             LoadFromDisk();
             UpdateButton.IsEnabled = !_updating;
             BugButton.IsEnabled = true;
+            AutoConfigButton.IsEnabled = true;
             WindowState = WindowState.Normal;
             Activate();
             _clockTick?.Resume(this);
@@ -441,6 +484,165 @@ public partial class MainWindow : Window
                 await RunGuidedBugReportAsync(failedCode);
             }
         }
+    }
+
+    private void ApplyHardwareLabels(HardwareProfile hw)
+    {
+        var hasDlss = HardwareAdvisor.HasDlssDll(CnfRoot);
+        var family = hw.UpscalerFamilyLabel(hasDlss);
+        var prefix = (hw.Vendor == GpuVendor.Nvidia && hasDlss) ? "dlss" : "fsr";
+        var nativeSuffix = (hw.Vendor == GpuVendor.Amd && hw.SupportsFsr4) ? "(100% + ML)" : "(100%)";
+
+        var labels = new Dictionary<string, (string Tag, string Label)>
+        {
+            ["native"] = ($"{prefix}:native", $"{family} Native AA {nativeSuffix}"),
+            ["ultra quality"] = ($"{prefix}:ultra quality", $"{family} Ultra Quality (77%)"),
+            ["quality"] = ($"{prefix}:quality", $"{family} Quality (67%)"),
+            ["balanced"] = ($"{prefix}:balanced", $"{family} Balanced (58%)"),
+            ["performance"] = ($"{prefix}:performance", $"{family} Performance (50%)")
+        };
+
+        foreach (var item in UpscalerBox.Items.OfType<ComboBoxItem>())
+        {
+            var tag = item.Tag?.ToString() ?? "";
+            var colon = tag.IndexOf(':');
+            if (colon <= 0) continue;
+            var engine = tag[..colon];
+            if (engine is not ("fsr" or "dlss")) continue;
+            var mode = tag[(colon + 1)..];
+            if (labels.TryGetValue(mode, out var info))
+            {
+                item.Tag = info.Tag;
+                item.Content = info.Label;
+            }
+        }
+
+        AutoConfigButton.ToolTip = "Click to auto-configure for your PC:\n\n" + hw.SummaryBlock();
+    }
+
+    private void AutoConfigButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_running || _updating) return;
+        _hardware = HardwareAdvisor.Detect();
+        ApplyHardwareLabels(_hardware);
+        PromptAutoConfigure(isFirstRun: false);
+    }
+
+    private void PromptAutoConfigure(bool isFirstRun)
+    {
+        var hw = _hardware ?? HardwareAdvisor.Detect();
+        var preset = HardwareAdvisor.Recommend(hw, HardwareAdvisor.HasDlssDll(CnfRoot));
+
+        var intro = isFirstRun
+            ? "First-time setup detected! CNF-KittyGasm scanned your PC hardware and monitor:"
+            : "Detected PC hardware and monitor:";
+
+        var msg =
+            $"{intro}\n\n" +
+            hw.SummaryBlock() + "\n\n" +
+            "Recommended Settings:\n" +
+            preset.SummaryBlock() + "\n\n" +
+            "Apply and save these settings now?";
+
+        var answer = MessageBox.Show(
+            msg,
+            "CNF-KittyGasm — Hardware Auto-Configure",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Information);
+
+        if (answer != MessageBoxResult.Yes) return;
+
+        _loading = true;
+        try
+        {
+            SelectTag(ConsoleBox, preset.ConsoleProfile, "series-x");
+            SelectTag(DisplayModeBox, preset.DisplayMode, "borderless");
+            SelectTag(ResolutionBox, preset.Resolution, "2560x1440");
+            SelectTag(FrameRateBox, preset.FrameRate, "30");
+            SelectTag(UpscalerBox, preset.UpscalerTag, "fsr:quality");
+            SelectTag(FrameGenBox, preset.FrameGenTag, "off");
+            SelectTag(WaterPresetBox, preset.WaterPreset, "default");
+            SelectTag(StreamingBox, preset.StreamingPreset, "auto");
+            SelectTag(AntiLagBox, preset.AntiLagTag, "0");
+            SharpTexCheck.IsChecked = preset.SharpTextures;
+            MotionBlurCheck.IsChecked = preset.MotionBlur;
+            SkipIntroCheck.IsChecked = preset.SkipIntro;
+            UpdateFrameGenEnabled();
+        }
+        finally
+        {
+            _loading = false;
+        }
+
+        try
+        {
+            SaveToDisk();
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = $"Auto-configured for {hw.ShortGpuLabel()} ({preset.Resolution}, {preset.UpscalerFriendly}, {preset.FrameRate} FPS).";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Could not save auto-configured settings: " + ex.Message, "CNF-KittyGasm", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void RunHardwareSelfTest(string outPath)
+    {
+        var sb = new StringBuilder();
+        var hw = _hardware ?? HardwareAdvisor.Detect();
+        var livePreset = HardwareAdvisor.Recommend(hw, HardwareAdvisor.HasDlssDll(CnfRoot));
+        sb.AppendLine("=== LIVE MACHINE ===");
+        sb.AppendLine(hw.SummaryBlock());
+        sb.AppendLine($"Tier={hw.Tier} SupportsFsr4={hw.SupportsFsr4} Hybrid={hw.HasHybridGraphics}");
+        sb.AppendLine("--- Live Preset ---");
+        sb.AppendLine(livePreset.SummaryBlock());
+
+        // Synthetic matrix verification
+        var cases = new (string Label, HardwareProfile Profile, bool HasDlss)[]
+        {
+            ("Wife PC: i5-13600K + RX 6900 XT (16GB) @ 1440p 144Hz", new HardwareProfile
+            {
+                CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
+                RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
+                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
+                Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
+                DisplayWidth = 2560, DisplayHeight = 1440, DisplayRefreshHz = 144, DisplayScalePercent = 100
+            }, false),
+            ("4K TV + RX 6900 XT (16GB) @ 4K 60Hz (150% DPI)", new HardwareProfile
+            {
+                CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
+                RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
+                SupportsFsr4 = false, Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
+                DisplayWidth = 3840, DisplayHeight = 2160, DisplayRefreshHz = 60, DisplayScalePercent = 150
+            }, false),
+            ("4K Monitor + RTX 4060 (8GB) + 6-core CPU @ 4K 60Hz", new HardwareProfile
+            {
+                CpuName = "Intel(R) Core(TM) i5-12400F", PhysicalCores = 6, LogicalCores = 8,
+                RamGiB = 16, GpuName = "NVIDIA GeForce RTX 4060", Vendor = GpuVendor.Nvidia, VramGiB = 8,
+                SupportsFsr4 = false, Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Nvidia, "NVIDIA GeForce RTX 4060", 8),
+                DisplayWidth = 3840, DisplayHeight = 2160, DisplayRefreshHz = 60, DisplayScalePercent = 150
+            }, false),
+            ("Ultrawide 3440x1440 + RX 9070 XT (16GB) @ 165Hz", new HardwareProfile
+            {
+                CpuName = "Intel(R) Core(TM) Ultra 7 270K Plus", PhysicalCores = 24, LogicalCores = 24, PCores = 8, ECores = 16,
+                RamGiB = 32, GpuName = "AMD Radeon RX 9070 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
+                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 9070 XT"),
+                Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 9070 XT", 16),
+                DisplayWidth = 3440, DisplayHeight = 1440, DisplayRefreshHz = 165, DisplayScalePercent = 100
+            }, false),
+        };
+
+        foreach (var (label, prof, dlss) in cases)
+        {
+            var p = HardwareAdvisor.Recommend(prof, dlss);
+            sb.AppendLine();
+            sb.AppendLine($"=== {label} ===");
+            sb.AppendLine($"console={p.ConsoleProfile} res={p.Resolution} disp={p.DisplayMode} up={p.UpscalerTag} ({p.UpscalerFriendly}) fps={p.FrameRate} water={p.WaterPreset} stream={p.StreamingPreset}");
+            foreach (var n in p.Notes) sb.AppendLine("  note: " + n);
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+        File.WriteAllText(outPath, sb.ToString());
     }
 
     private async void BugButton_Click(object sender, RoutedEventArgs e)
