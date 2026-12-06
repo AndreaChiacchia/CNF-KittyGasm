@@ -1,15 +1,15 @@
-# CNF-KittyGasm (`v1.0.0`)
+# CNF-KittyGasm (`v1.0.1`)
 
-An AMD-tuned fork of [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later) with a custom pre-play WPF launcher, in-game `F10` Restart & Quit, an updated shader loading bar, and a curated stack of GPU, streaming, audio, and input improvements.
+An AMD-tuned fork of [**gamingwithhomie/larp**](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later) with a custom pre-play WPF launcher, in-game `F10` Restart & Quit, an updated shader loading bar, live window title-bar telemetry, and a curated stack of GPU, memory, streaming, audio, and input improvements.
 
 **This repository contains no game files, code, or assets.** You must supply your own legally owned copy of the title. All upstream credits belong to [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp), [VIctory](https://github.com/Marvisak/VIctory), and the community contributors.
 
-### What's New in CNF-KittyGasm `v1.0.0`
-- **Custom Pre-Play Launcher (`launcher/CnfLauncher`):** Pre-play WPF settings window to configure Display Mode (`Borderless / Windowed / Exclusive Fullscreen`), Resolution, FPS Cap, FSR 4 & AA, Frame Generation, Exposure, Water & Reflections preset, Controller / Auto / Mouse & Keyboard profile, Xbox Series X / Series S profile, `F10` Menu Style, Skip 4K Intro, Crisp Textures (`Mip Bias -0.5`), and Motion Blur before launching.
-- **In-Game `F10` Menu Restart & Quit:** Classic `F10` panel now includes **Restart game** right above **Quit game** (matching the Tabbed New Look) with double-press confirmation.
-- **AMD GPU & Frame Pacing Improvements:** Scoped UAV barriers, batched resource transitions, waitable frame pacing, pooled AMD host copy slabs, multi-drop non-critical pipeline wait budget, RAM- and CPU-aware pipeline workers with compute-first scheduling and AMD 8-worker crash protection + automatic recovery, native FP8 FSR 4 tuning, opt-in Radeon Anti-Lag 2, and automatic discrete GPU selection.
-- **Streaming, Memory, Audio & Input Fixes:** 12/16 GB VRAM aliasing with idle VRAM/RAM cache caps and leak fixes, DirectStorage head-of-line streaming fix with per-worker handles, faster BCPack/zlib decompression, minute-by-minute memory telemetry + opt-in orphan buffer cleanup, Windows Pro Audio sound threads, automatic in-game TAA bypass when using an external upscaler, ultrawide 5120×1440 output, water black-square and HDR/visual shader fixes, improved mouse & keyboard controls (1:1 camera, mappable mouse buttons, boat/aircraft binds), and native Switch Pro controller support.
-- **Updated Shader Bar & Clean Window Title:** Updated animated shader loading bar with loaded / skipped / newly compiled counts and clean `CNF-KittyGasm` window caption.
+### What's New in CNF-KittyGasm `v1.0.1`
+- **Long-Session RAM Leak Fixes:** Eliminated progressive private RAM commit growth over 45–60+ minute sessions (fixed `draw::Built`, placed-view padding, and `PLACED_RAW` heap leaks, plus capped ownerless placed views via `LARP_OWNERLESS_VIEWS` so the view table cannot grow unbounded).
+- **Live Window Title-Bar Telemetry:** Windowed title bar now shows `CNF-KittyGasm (FPS | 1% low | GPU °C | Hotspot °C)` using rolling 300-frame `1% low` FPS and background AMD ADL2 (`atiadlxx.dll`) GPU edge + hotspot temperature polling with zero render-thread overhead.
+- **Reduced Hitches & Stutter:** Async 5-second memory sweep without stalling the GPU, targeted ray-tracing UAV barriers, and APU audio heap working-set locking (`LARP_AUDIO_LOCK`).
+- **Display, Descriptor, Loader & Controller Fixes:** Prevented borderless fullscreen No Signal on high-refresh DSC monitors, scoped `-1px` borderless height properly, kept borderless windows cleanly above the Windows taskbar on focus, fixed null unordered buffer view descriptors, rejected truncated pipeline stream subobjects, flushed CPU instruction cache for generated/replay/TLS thunks, handled UTF-8 BOM in `settings.ini`, and ensured DualSense R2/L2 adaptive triggers release cleanly on zero-strength and process exit.
+- **Includes Everything from `v1.0.0`:** Custom pre-play WPF launcher (`launcher/CnfLauncher`), Classic `F10` Restart & Quit, updated animated shader loading bar, 12/16 GB VRAM aliasing & idle cache caps, AMD copy slabs, scoped UAV barriers & waitable pacing, DirectStorage HoL/handle/BCPack speedups, Windows Pro Audio threads, TAA bypass with external upscalers, 5120×1440 ultrawide, water black-square & HDR/visual fixes, 1:1 mouse camera & mappable mouse buttons, and Switch Pro HID support.
 
 ---
 
