@@ -103,17 +103,25 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_module(parts).map(|(l, _)| l)
+    lower_with(parts, |l| l.run())
 }
 
+#[cfg(test)]
 fn lower_with_module(parts: &Parts) -> Result<(Lowered, super::bitcode::Module), ShaderError> {
+    lower_with(parts, |l| l.run_with_module())
+}
+
+fn lower_with<T>(
+    parts: &Parts,
+    run: impl for<'a> Fn(Lower<'a>) -> Result<T, Stop>,
+) -> Result<T, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run_with_module() {
+        match run(Lower::new(parts, &bad, &ask, &together, &wavewise)) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -3580,7 +3588,31 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    fn run(mut self) -> Result<Lowered, Stop> {
+        self.run_body()?;
+        self.s.samplers = self.samplers.len() as u32;
+        let mut lowered = self.take_lowered();
+        lowered.dxil = {
+            let _zone = larp_tracy::zone!("shader: write DXIL");
+            self.s.finish()
+        };
+        Ok(lowered)
+    }
+
+    #[cfg(test)]
     fn run_with_module(mut self) -> Result<(Lowered, super::bitcode::Module), Stop> {
+        self.run_body()?;
+        self.s.samplers = self.samplers.len() as u32;
+        let mut lowered = self.take_lowered();
+        let (dxil, module) = {
+            let _zone = larp_tracy::zone!("shader: write DXIL");
+            self.s.finish_module()
+        };
+        lowered.dxil = dxil;
+        Ok((lowered, module))
+    }
+
+    fn run_body(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -3726,35 +3758,29 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        let user_data = self.user_reads.values().copied().collect();
-        self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
-        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
-        let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
-        let (dxil, module) = {
-            let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_module()
-        };
-        Ok((
-            Lowered {
-                wave_size,
-                cmp_samplers,
-                root_cbvs,
-                root_srvs,
-                root_uavs,
-                half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-                half_accesses: self.half_accesses,
-                lds_meetings: self.lds_counts,
-                constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
-                slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
-                dxil,
-                user_data,
-                samplers: self.samplers,
-            },
-            module,
-        ))
+        Ok(())
+    }
+
+    fn take_lowered(&mut self) -> Lowered {
+        Lowered {
+            wave_size: self.s.wave_size,
+            cmp_samplers: self.s.cmp_samplers,
+            root_cbvs: self.s.root_cbvs.iter().map(|r| r.0).collect(),
+            root_srvs: self.s.root_srvs.iter().map(|r| r.0).collect(),
+            root_uavs: self.s.root_uavs.iter().map(|r| r.0).collect(),
+            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            half_accesses: self.half_accesses,
+            lds_meetings: self.lds_counts,
+            constant_reads: self
+                .constant_reads
+                .iter()
+                .map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed))
+                .collect(),
+            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            dxil: Vec::new(),
+            user_data: self.user_reads.values().copied().collect(),
+            samplers: std::mem::take(&mut self.samplers),
+        }
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -9323,13 +9349,18 @@ impl<'a> Lower<'a> {
         }
         let none = HashSet::new();
         let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
-            let at = &p.blocks[b].insts[i];
-            !takes.contains(&(b, i)) && {
-                let operands = crate::ir::operand_reads(p, at);
-                at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
-            }
-        })
+        values
+            .iter()
+            .flat_map(|v| r.insts.get(v).into_iter().flatten())
+            .any(|&(b, i)| {
+                let at = &p.blocks[b].insts[i];
+                !takes.contains(&(b, i)) && {
+                    let operands = crate::ir::operand_reads(p, at);
+                    at.reads
+                        .iter()
+                        .any(|r| values.contains(&r.1) && operands.contains(&r.0))
+                }
+            })
     }
 
     /// The word of what `src` names is taken as a view's slot alone (a
@@ -15374,8 +15405,11 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 /// A buffer's size read from its descriptor (record count taken as a number)
-/// and a load indexed by it: AMD's compiler (`amdxc64.dll`) read a null
-/// pointer compiling the two in one block.
+/// and a load indexed by it: AMD's compiler (`amdxc64.dll`, RX 9070 XT) read
+/// a null pointer compiling the two in one block, and the process ended. The
+/// synthetic program is MalfoyDraco99's from `fxceless/victory-fork#452`; the
+/// host test is ported from `cool_fox` #175 by IxMxAMAR and omar-akermi
+/// (GPL-3.0-or-later).
 #[cfg(test)]
 mod dims_tests {
     use super::super::bitcode::Module;
