@@ -169,11 +169,21 @@
                                                    TextTrimming="CharacterEllipsis"
                                                    Margin="0,2,8,0"/>
                                     </StackPanel>
-                                    <Border Grid.Column="1" VerticalAlignment="Center"
-                                            Background="#132A1F" BorderBrush="#1F5137" BorderThickness="1"
-                                            CornerRadius="12" Padding="10,4">
-                                        <TextBlock x:Name="GameStatusText" Text="✓ Game Ready" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentGreen}"/>
-                                    </Border>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Border x:Name="UpdateBadge"
+                                                Visibility="Collapsed"
+                                                Background="#3B2F0B" BorderBrush="#FDE047" BorderThickness="1"
+                                                CornerRadius="12" Padding="8,4" Margin="0,0,6,0"
+                                                Cursor="Hand"
+                                                MouseLeftButtonUp="UpdateBadge_Click"
+                                                ToolTip="A newer version is available on GitHub — click to update">
+                                            <TextBlock x:Name="UpdateBadgeText" Text="★ Update" FontSize="11" FontWeight="Bold" Foreground="#FDE047"/>
+                                        </Border>
+                                        <Border Background="#132A1F" BorderBrush="#1F5137" BorderThickness="1"
+                                                CornerRadius="12" Padding="10,4">
+                                            <TextBlock x:Name="GameStatusText" Text="✓ Game Ready" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentGreen}"/>
+                                        </Border>
+                                    </StackPanel>
                                 </Grid>
 
                                 <!-- Settings Grid inside the Belly -->
@@ -347,15 +357,22 @@
                                     <Button x:Name="PlayButton"
                                             Grid.Column="0"
                                             Content="▶   Play GTA VI"
-                                            MinWidth="195"
-                                            Padding="22,9"
+                                            MinWidth="168"
+                                            Padding="18,9"
                                             Style="{StaticResource PrimaryButton}"
                                             Click="PlayButton_Click"/>
 
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="13,9" Margin="0,0,6,0" Click="OpenLog_Click"/>
-                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="13,9" Margin="0,0,6,0" Click="OpenSettings_Click"/>
-                                        <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="14,9" Click="Close_Click"/>
+                                        <Button x:Name="UpdateButton"
+                                                Content="↻ Update"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Padding="11,9"
+                                                Margin="0,0,6,0"
+                                                ToolTip="Check GitHub for CNF-KittyGasm updates"
+                                                Click="UpdateButton_Click"/>
+                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="10,9" Margin="0,0,6,0" Click="OpenLog_Click"/>
+                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="10,9" Margin="0,0,6,0" Click="OpenSettings_Click"/>
+                                        <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="10,9" Click="Close_Click"/>
                                     </StackPanel>
                                 </Grid>
                             </Grid>

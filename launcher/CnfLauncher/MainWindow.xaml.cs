@@ -34,6 +34,8 @@ public partial class MainWindow : Window
 
     private bool _loading;
     private bool _running;
+    private bool _updating;
+    private ReleaseInfo? _availableUpdate;
     private Storyboard? _clockTick;
 
     public MainWindow()
@@ -46,14 +48,20 @@ public partial class MainWindow : Window
             _clockTick?.Begin(this, isControllable: true);
 
             var args = Environment.GetCommandLineArgs();
+            var verifyUi = false;
             for (int i = 1; i < args.Length - 1; i++)
             {
                 if (args[i] == "--verify-ui")
                 {
+                    verifyUi = true;
                     VerifyAndScreenshot(args[i + 1]);
                     Close();
                     break;
                 }
+            }
+            if (!verifyUi)
+            {
+                _ = CheckForUpdatesAsync(silent: true);
             }
         };
     }
@@ -89,6 +97,7 @@ public partial class MainWindow : Window
         report.AppendLine("MinimizeButton: " + CheckHit(RootCanvas, MinimizeButton));
         report.AppendLine("CloseButton:    " + CheckHit(RootCanvas, CloseButton));
         report.AppendLine("PlayButton:     " + CheckHit(RootCanvas, PlayButton));
+        report.AppendLine("UpdateButton:   " + CheckHit(RootCanvas, UpdateButton));
         report.AppendLine("DisplayModeBox: " + CheckHit(RootCanvas, DisplayModeBox));
         report.AppendLine("MenuStyleBox:   " + CheckHit(RootCanvas, MenuStyleBox));
         report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
@@ -392,6 +401,172 @@ public partial class MainWindow : Window
     {
         if (File.Exists(SettingsIni))
             Process.Start(new ProcessStartInfo(SettingsIni) { UseShellExecute = true });
+    }
+
+    private void UpdateBadge_Click(object sender, MouseButtonEventArgs e) => UpdateButton_Click(sender, new RoutedEventArgs());
+
+    private async void UpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updating || _running) return;
+
+        if (_availableUpdate != null)
+        {
+            await PromptAndInstallUpdateAsync(_availableUpdate);
+            return;
+        }
+
+        var result = await CheckForUpdatesAsync(silent: false);
+        if (result?.UpdateAvailable == true && result.Latest != null)
+        {
+            await PromptAndInstallUpdateAsync(result.Latest);
+        }
+    }
+
+    private async Task<UpdateCheckResult?> CheckForUpdatesAsync(bool silent)
+    {
+        if (_updating) return null;
+        _updating = true;
+        try
+        {
+            UpdateButton.IsEnabled = false;
+            if (!silent)
+            {
+                UpdateButton.Content = "Checking…";
+                StatusText.Foreground = (Brush)FindResource("TextMuted");
+                StatusText.Text = "Checking GitHub for the latest CNF-KittyGasm release…";
+            }
+
+            var result = await Updater.CheckLatestReleaseAsync(BuildTxt);
+            if (result.Error != null)
+            {
+                _availableUpdate = null;
+                UpdateBadge.Visibility = Visibility.Collapsed;
+                UpdateButton.Style = (Style)FindResource("SecondaryButton");
+                UpdateButton.Content = "↻ Update";
+                UpdateButton.ToolTip = $"Last check failed ({result.Error}). Click to retry.";
+                if (!silent)
+                {
+                    StatusText.Foreground = (Brush)FindResource("TextMuted");
+                    StatusText.Text = "Could not check GitHub for updates: " + result.Error;
+                }
+                return result;
+            }
+
+            if (result.UpdateAvailable && result.Latest != null)
+            {
+                _availableUpdate = result.Latest;
+                var latestVer = Updater.FormatVersion(result.Latest.ParsedVersion);
+                var currentVer = Updater.FormatVersion(result.CurrentVersion);
+                UpdateBadgeText.Text = $"★ {latestVer}";
+                UpdateBadge.Visibility = Visibility.Visible;
+                UpdateButton.Style = (Style)FindResource("UpdateAlertButton");
+                UpdateButton.Content = $"⬇ {latestVer}";
+                UpdateButton.ToolTip = $"Update available: {latestVer} (installed: {currentVer}). Click to download and install.";
+                StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+                StatusText.Text = $"★ Update available: {latestVer} (installed: {currentVer}) — click ⬇ {latestVer} to update.";
+            }
+            else
+            {
+                _availableUpdate = null;
+                var currentVer = Updater.FormatVersion(result.CurrentVersion);
+                UpdateBadge.Visibility = Visibility.Collapsed;
+                UpdateButton.Style = (Style)FindResource("SecondaryButton");
+                UpdateButton.Content = "↻ Update";
+                UpdateButton.ToolTip = $"Up to date ({currentVer}). Click to check GitHub again.";
+                if (!silent)
+                {
+                    StatusText.Foreground = (Brush)FindResource("AccentGreen");
+                    StatusText.Text = $"✓ CNF-KittyGasm {currentVer} is up to date.";
+                }
+            }
+
+            return result;
+        }
+        finally
+        {
+            _updating = false;
+            UpdateButton.IsEnabled = !_running;
+        }
+    }
+
+    private async Task PromptAndInstallUpdateAsync(ReleaseInfo release)
+    {
+        if (Process.GetProcessesByName("larp").Length > 0 ||
+            Process.GetProcessesByName("game_scarlett_master").Length > 0)
+        {
+            MessageBox.Show(
+                "Please close GTA VI / larp.exe before installing the update.",
+                "CNF-KittyGasm Updater",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        var currentVer = Updater.FormatVersion(Updater.GetInstalledVersion(BuildTxt));
+        var targetVer = Updater.FormatVersion(release.ParsedVersion);
+
+        if (release.UpdateZip == null && release.LarpExe == null && release.LauncherExe == null)
+        {
+            var open = MessageBox.Show(
+                $"CNF-KittyGasm {targetVer} is available on GitHub (installed: {currentVer}), but no automatic download package was attached.\n\nOpen the release page in your browser?",
+                "CNF-KittyGasm Updater",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Information);
+            if (open == MessageBoxResult.Yes)
+            {
+                Process.Start(new ProcessStartInfo(release.HtmlUrl) { UseShellExecute = true });
+            }
+            return;
+        }
+
+        var sizeNote = release.UpdateZip is { Size: > 0 } z
+            ? $" ({z.Size / (1024.0 * 1024.0):0.0} MB)"
+            : "";
+
+        var confirm = MessageBox.Show(
+            $"Update CNF-KittyGasm from {currentVer} to {targetVer}{sizeNote}?\n\n" +
+            "Your game files, saves, settings, and shader cache will not be modified. " +
+            "The launcher will download, verify, apply the update, and restart automatically.",
+            "CNF-KittyGasm Updater",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _updating = true;
+        PlayButton.IsEnabled = false;
+        UpdateButton.IsEnabled = false;
+        UpdateButton.Content = "Updating…";
+
+        try
+        {
+            var progress = new Progress<string>(msg =>
+            {
+                StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+                StatusText.Text = msg;
+            });
+
+            await Updater.DownloadAndStageUpdateAsync(release, CnfRoot, progress);
+            Close();
+        }
+        catch (Exception ex)
+        {
+            _updating = false;
+            PlayButton.IsEnabled = !_running;
+            UpdateButton.IsEnabled = true;
+            UpdateButton.Content = $"⬇ {targetVer}";
+            StatusText.Foreground = (Brush)FindResource("TextMuted");
+            StatusText.Text = "Update failed: " + ex.Message;
+
+            var open = MessageBox.Show(
+                $"Automatic update failed:\n{ex.Message}\n\nOpen the GitHub release page to download manually?",
+                "CNF-KittyGasm Updater",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Error);
+            if (open == MessageBoxResult.Yes)
+            {
+                Process.Start(new ProcessStartInfo(release.HtmlUrl) { UseShellExecute = true });
+            }
+        }
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
