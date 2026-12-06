@@ -1133,13 +1133,12 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
         LISTED_COUNT.store(0, Ordering::Relaxed);
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1147,7 +1146,7 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                continue;
+                return;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
@@ -1157,9 +1156,9 @@ fn listed() {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        }
+        });
         tracing::info!(
-            listed = list.len(),
+            listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
