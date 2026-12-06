@@ -76,6 +76,8 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    InputMode,
+    ButtonIcons,
     Profile,
     Enabled,
     Sensitivity,
@@ -89,6 +91,8 @@ enum ControlRow {
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::InputMode,
+        ControlRow::ButtonIcons,
         ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
@@ -565,8 +569,42 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+fn start_choice_count(key: &str, fallback: usize) -> usize {
+    super::extra::start(key).map_or(fallback, |i| super::extra::STARTS[i].values.len())
+}
+
+fn start_edit_choice_text(key: &str, idx: usize) -> String {
+    super::extra::start(key)
+        .and_then(|i| super::extra::STARTS[i].values.get(idx))
+        .map(|v| super::extra::name(v.1).to_owned())
+        .unwrap_or_default()
+}
+
+fn start_row_info(
+    s: &State,
+    key: &str,
+    when_tag: &'static str,
+    label_key: &'static str,
+    about_key: &'static str,
+) -> (String, String, &'static str, String) {
+    let Some(i) = super::extra::start(key) else {
+        return (String::new(), String::new(), "controls.tag.env", String::new());
+    };
+    let o = &super::extra::STARTS[i];
+    let at = super::extra::current(s, i);
+    let tag = if super::extra::fixed(i) { "controls.tag.env" } else { when_tag };
+    (
+        larp_core::i18n::text(label_key).to_owned(),
+        super::extra::name(o.values[at].1).to_owned(),
+        tag,
+        larp_core::i18n::text(about_key).to_owned(),
+    )
+}
+
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
+        ControlRow::InputMode => start_choice_count("controls", 3),
+        ControlRow::ButtonIcons => start_choice_count("prompts", 4),
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
@@ -577,8 +615,14 @@ fn control_choice_count(row: ControlRow) -> usize {
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
     match row {
+        ControlRow::InputMode => {
+            super::extra::start("controls").map_or(0, |i| super::extra::current(s, i))
+        }
+        ControlRow::ButtonIcons => {
+            super::extra::start("prompts").map_or(0, |i| super::extra::current(s, i))
+        }
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -604,6 +648,8 @@ fn control_on_off(idx: usize) -> &'static str {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::InputMode => start_edit_choice_text("controls", idx),
+        ControlRow::ButtonIcons => start_edit_choice_text("prompts", idx),
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -634,6 +680,36 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     // The note is localized; the log line stays English.
     let res = match row {
+        ControlRow::InputMode | ControlRow::ButtonIcons => {
+            let (key, label_key, suffix) = match row {
+                ControlRow::InputMode => (
+                    "controls",
+                    "look.start.controls.label",
+                    "live; button icons update on restart",
+                ),
+                _ => (
+                    "prompts",
+                    "look.start.prompts.label",
+                    larp_core::i18n::text("look.console.next"),
+                ),
+            };
+            let Some(i) = super::extra::start(key) else {
+                return;
+            };
+            if super::extra::fixed(i) {
+                s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                return;
+            }
+            if super::extra::current(s, i) != idx {
+                super::extra::set(s, i, idx);
+            }
+            let choice = start_edit_choice_text(key, idx);
+            s.menu.note = Some(format!(
+                "{} -> {choice} ({suffix})",
+                larp_core::i18n::text(label_key)
+            ));
+            return;
+        }
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -803,8 +879,27 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match cur {
+            ControlRow::InputMode => {
+                if super::extra::start("controls").is_some_and(super::extra::fixed) {
+                    s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                } else {
+                    s.menu.edit = Some(control_current_edit_idx(s, cur));
+                }
+            }
+            ControlRow::ButtonIcons => {
+                if super::extra::start("prompts").is_some_and(super::extra::fixed) {
+                    s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                } else {
+                    s.menu.edit = Some(control_current_edit_idx(s, cur));
+                }
+            }
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
-                s.menu.note = Some(larp_core::i18n::text("controls.note.fixed_by_pad").to_owned());
+                let msg = if super::extra::start("controls").is_some_and(super::extra::fixed) {
+                    larp_core::i18n::text("controls.note.fixed_by_pad").to_owned()
+                } else {
+                    "Disabled while Input mode is Gamepad. Change Input mode above to Auto or Mouse & keyboard.".to_owned()
+                };
+                s.menu.note = Some(msg);
             }
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
@@ -815,7 +910,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
     } else if act & BACK != 0 {
@@ -1002,12 +1097,26 @@ fn bind_about(key: &str, fallback: &'static str) -> String {
     larp_core::i18n::lookup(&key).unwrap_or(fallback).to_owned()
 }
 
-fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) {
+fn control_row_info(s: &State, item: ControlRow) -> (String, String, &'static str, String) {
     let on_off = |v: bool| {
         larp_core::i18n::text(if v { "menu.choice.on" } else { "menu.choice.off" }).to_owned()
     };
     let text = |key| larp_core::i18n::text(key).to_owned();
     match item {
+        ControlRow::InputMode => start_row_info(
+            s,
+            "controls",
+            "menu.when.now",
+            "look.start.controls.label",
+            "look.start.controls.about",
+        ),
+        ControlRow::ButtonIcons => start_row_info(
+            s,
+            "prompts",
+            "controls.tag.restart",
+            "look.start.prompts.label",
+            "look.start.prompts.about",
+        ),
         ControlRow::Profile => (
             "Controls profile".to_owned(),
             mouse::profile().label().to_owned(),
@@ -1105,7 +1214,7 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
+        let (label, value, tag, _) = control_row_info(s, item);
         let tag_text = larp_core::i18n::text(tag);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
@@ -1149,7 +1258,7 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let selected_about = list
         .get(at)
-        .map(|&item| control_row_info(item).3)
+        .map(|&item| control_row_info(s, item).3)
         .unwrap_or_default();
     let mut about = wrap(&selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
