@@ -225,11 +225,14 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     if page == TAB_PICTURE {
         list.push(DISPLAY_ROW);
         list.push(STYLE_ROW);
+        list.push(RESTART_ROW);
         list.push(QUIT_ROW);
     }
     list
 }
 
+/// Restarting the game as a row of the classic panel (not one of the options).
+const RESTART_ROW: usize = usize::MAX - 3;
 /// The window mode as a row of the classic panel (not one of the options).
 const DISPLAY_ROW: usize = usize::MAX - 2;
 /// The menu's style as a row of the classic panel (not one of the options).
@@ -479,11 +482,21 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let restart_armed =
+        s.menu.note.as_deref() == Some(larp_core::i18n::text("look.restart.again"));
     let quit_armed =
         s.menu.note.as_deref() == Some(larp_core::i18n::text("look.quit.again"));
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
+        return;
+    }
+    if o == RESTART_ROW && act & CONFIRM != 0 {
+        if !restart_armed {
+            s.menu.note = Some(larp_core::i18n::text("look.restart.again").to_owned());
+        } else if !extra::restart() {
+            s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
+        }
         return;
     }
     if o == QUIT_ROW && act & CONFIRM != 0 {
@@ -1205,6 +1218,18 @@ fn show_classic(s: &State) {
             ));
             continue;
         }
+        if o == RESTART_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, larp_core::i18n::text("look.restart.label"), tone),
+                    span(VALUE_AT, larp_core::i18n::text("look.restart.value"), Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                ],
+            ));
+            continue;
+        }
         if o == QUIT_ROW {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             rows.push(row(
@@ -1260,6 +1285,7 @@ fn show_classic(s: &State) {
     rows.push(rule());
     let display_row = list.get(at) == Some(&DISPLAY_ROW);
     let style_row = list.get(at) == Some(&STYLE_ROW);
+    let restart_row = list.get(at) == Some(&RESTART_ROW);
     let quit_row = list.get(at) == Some(&QUIT_ROW);
     let selected = list.get(at).filter(|&&o| o < s.opts.len()).map(|&o| &s.opts[o]);
     let mut about = match selected {
@@ -1268,6 +1294,7 @@ fn show_classic(s: &State) {
             wrap(larp_core::i18n::text("look.start.display_mode.about"), (COLUMNS - 2) as usize)
         }
         None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        None if restart_row => wrap(larp_core::i18n::text("look.restart.about"), (COLUMNS - 2) as usize),
         None if quit_row => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         None => Vec::new(),
     };
