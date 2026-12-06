@@ -182,6 +182,12 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::stall::start();
+        // Anti-Lag 2 paces the frame's start once per frame, after the
+        // clock's sleep (a delay before it would only shorten that sleep)
+        // and before the title polls input (`LARP_ANTILAG2=1`, Windows only,
+        // off while frame generation runs).
+        #[cfg(windows)]
+        crate::antilag::frame_start();
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
