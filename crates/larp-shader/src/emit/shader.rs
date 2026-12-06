@@ -1396,7 +1396,9 @@ mod tests {
             ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
         });
         assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
-    }\r\n\r\n    use crate::emit::bitcode::{Bin, Term};
+    }
+
+    use crate::emit::bitcode::{Bin, Term};
 
     fn slow_op(
         s: &mut Shader,
