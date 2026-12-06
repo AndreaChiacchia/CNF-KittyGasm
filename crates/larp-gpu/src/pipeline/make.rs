@@ -1119,8 +1119,10 @@ fn progress() {
         let mut previous = CacheCounts::default();
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
+        let mut phase: u32 = 0;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let active = shown.is_some() || HOLD.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(if active { 45 } else { 250 }));
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -1155,9 +1157,10 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts)) {
+            if hold || of >= SHOWN_FROM {
+                phase = phase.wrapping_add(1);
                 shown = Some((made, of, counts));
-                crate::overlay::show_at_top(progress_panel(made, of, counts));
+                crate::overlay::show_at_top(progress_panel(made, of, counts, phase));
             }
         }
     });
@@ -1194,7 +1197,7 @@ impl CacheCounts {
     }
 }
 
-fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, counts: CacheCounts, phase: u32) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     use larp_core::i18n::{display_width, text};
     let title = text("overlay.preparing_pipelines");
@@ -1224,7 +1227,7 @@ fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Pa
                 band: Band::Plain,
                 spans: vec![Span { column: 0, text: detail, tone: Tone::Text }],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::NyanMeter { filled, phase, thick: 24 }, spans: Vec::new() },
         ],
     }
 }
@@ -2148,7 +2151,7 @@ mod tests {
             warm,
             CacheCounts { loaded: 100, skipped: 1900, new: 58000 },
         ] {
-            let panel = progress_panel(51000, 82000, counts);
+            let panel = progress_panel(51000, 82000, counts, 0);
             assert_eq!(panel.rows[0].spans[0].text, text("overlay.preparing_pipelines"));
             assert_eq!(panel.rows[0].spans[1].text, "51000 / 82000");
             let detail = &panel.rows[1].spans[0].text;

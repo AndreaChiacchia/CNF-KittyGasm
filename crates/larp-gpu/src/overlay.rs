@@ -63,6 +63,10 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// An animated pixel-art Nyan Cat squadron progress bar for shader
+    /// compilation (`filled` in 65,535ths of the track, `phase` advances
+    /// each animation tick, `thick` pixels high before scaling).
+    NyanMeter { filled: u16, phase: u32, thick: u8 },
 }
 
 /// Text at a column of the panel's grid.
@@ -256,6 +260,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
+        Band::NyanMeter { thick, .. } => u32::from(*thick) + 4,
         Band::Plain | Band::Selected => look.row,
     }
 }
@@ -369,6 +374,14 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
+            Band::NyanMeter { filled, phase, thick } => {
+                let (left, right) = (px(look.margin), px(w - look.margin));
+                let (top, bottom) = (px(y + 2), px(y + 2 + u32::from(*thick)));
+                let bottom = bottom.max(top + 1);
+                draw_nyan_meter(&mut fill, left, top, right, bottom, *filled, *phase);
+                y += rh;
+                continue;
+            }
             Band::Plain | Band::Head => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
@@ -463,6 +476,213 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+    }
+}
+
+/// Renders an animated squadron of pixel-art Nyan Cats zooming left-to-right
+/// over a wavy 6-colour rainbow trail inside the shader-loading progress track.
+fn draw_nyan_meter<F: FnMut(u32, u32, u32, u32, [u8; 3])>(
+    fill: &mut F,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    filled: u16,
+    phase: u32,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    const SPACE: [u8; 3] = [14, 42, 92];
+    const TRACK_BORDER: [u8; 3] = [56, 84, 138];
+    const STAR: [u8; 3] = [245, 250, 255];
+    const STAR_DIM: [u8; 3] = [140, 178, 232];
+    const RAINBOW: [[u8; 3]; 6] = [
+        [255, 24, 40],   // red
+        [255, 152, 0],   // orange
+        [255, 246, 20],  // yellow
+        [52, 238, 60],   // green
+        [12, 162, 255],  // blue
+        [152, 72, 255],  // violet
+    ];
+
+    // Two 18x11 pixel-art Nyan Cat frames (alternating paws + wagging tail).
+    const CAT_W: i32 = 18;
+    const CAT_H: i32 = 11;
+    const CAT_FRAMES: [&[&[u8]; 11]; 2] = [
+        &[
+            b"....KKKKKKKK......",
+            b"...KTTTTTTTTK.....",
+            b"..KTTPSPPPTK.K..K.",
+            b"..KTPPPPSPTKGK.KGK",
+            b"K..KTPPPPPTKGGGGGK",
+            b"KGGKTPSPPPTKGWKGWK",
+            b".KKKTPPPPPTKCGGCGK",
+            b"..KTTPSPPPTKGGGGGK",
+            b"...KTTTTTTTTKKKKK.",
+            b"...KK..KK..KK..KK.",
+            b"..KK..KK..KK..KK..",
+        ],
+        &[
+            b"....KKKKKKKK......",
+            b"...KTTTTTTTTK.....",
+            b"..KTTPSPPPTK.K..K.",
+            b"..KTPPPPSPTKGK.KGK",
+            b"...KTPPPPPTKGGGGGK",
+            b".KKKTPSPPPTKGWKGWK",
+            b"KGGKTPPPPPTKCGGCGK",
+            b"K.KTTPSPPPTKGGGGGK",
+            b"...KTTTTTTTTKKKKK.",
+            b"....KK..KK..KK..KK",
+            b".....KK..KK..KK..K",
+        ],
+    ];
+
+    let track_w = right - left;
+    let track_h = bottom - top;
+    // Deep-space Nyan background + crisp 1px border.
+    fill(left, top, right, bottom, TRACK_BORDER);
+    if track_w > 2 && track_h > 2 {
+        fill(left + 1, top + 1, right - 1, bottom - 1, SPACE);
+    }
+    let inner_l = left + 1;
+    let inner_t = top + 1;
+    let inner_r = right.saturating_sub(1);
+    let inner_b = bottom.saturating_sub(1);
+    if inner_r <= inner_l || inner_b <= inner_t {
+        return;
+    }
+
+    let inner_w = inner_r - inner_l;
+    let inner_h = inner_b - inner_t;
+    let dot = (inner_h / 12).max(1);
+    let vw = (inner_w / dot).max(1) as i32;
+    let vh = (inner_h / dot).max(1) as i32;
+    let y_pad = (inner_h.saturating_sub((vh as u32) * dot)) / 2;
+
+    let mut vdot = |vx: i32, vy: i32, colour: [u8; 3]| {
+        if vx < 0 || vy < 0 || vx >= vw || vy >= vh {
+            return;
+        }
+        let x0 = inner_l + (vx as u32) * dot;
+        let y0 = inner_t + y_pad + (vy as u32) * dot;
+        fill(x0, y0, (x0 + dot).min(inner_r), (y0 + dot).min(inner_b), colour);
+    };
+
+    let fill_vw = ((u64::from(filled) * (vw as u64)) / u64::from(u16::MAX)) as i32;
+
+    // Twinkling zooming stars evenly spread across the deep-space track.
+    let star_step = (vw / 22).max(9);
+    for slot in 0..22i32 {
+        let sx = (slot * star_step + (slot * 7) % 11 - (phase as i32 * 4)).rem_euclid(vw.max(1));
+        let sy = (slot * 5 + 2).rem_euclid((vh - 2).max(1)) + 1;
+        if sx > fill_vw + 2 {
+            let twinkle = ((phase as i32 + slot) & 3) == 0;
+            let c = if twinkle { STAR } else { STAR_DIM };
+            vdot(sx, sy, c);
+            if twinkle {
+                vdot(sx - 1, sy, STAR_DIM);
+                vdot(sx + 1, sy, STAR_DIM);
+                vdot(sx, sy - 1, STAR_DIM);
+                vdot(sx, sy + 1, STAR_DIM);
+            }
+        }
+    }
+
+    // Classic wavy 6-stripe Nyan rainbow filling 0..fill_vw.
+    let rainbow_h = 6i32;
+    let base_y = (vh - rainbow_h) / 2;
+    for vx in 0..fill_vw.min(vw) {
+        let wave = (((vx.wrapping_sub(phase as i32 * 3)) >> 2) & 1) as i32;
+        for (s, &colour) in RAINBOW.iter().enumerate() {
+            vdot(vx, base_y + s as i32 + wave - 1, colour);
+        }
+    }
+
+    // Helper to stamp one pixel-art Nyan Cat at (cx, cy), clipped to 0..fill_vw_clip.
+    let cat_y_base = (vh - CAT_H) / 2;
+    let mut stamp_cat = |cx: i32, cy: i32, frame: usize, max_x: i32| {
+        let sprite = CAT_FRAMES[frame & 1];
+        for (ry, row) in sprite.iter().enumerate() {
+            for (rx, &ch) in row.iter().enumerate().take(CAT_W as usize) {
+                let vx = cx + rx as i32;
+                if vx < 0 || vx >= max_x {
+                    continue;
+                }
+                let colour = match ch {
+                    b'K' => [12, 12, 18],
+                    b'T' => [255, 204, 140],
+                    b'P' => [255, 153, 255],
+                    b'S' => [255, 48, 148],
+                    b'G' => [164, 168, 178],
+                    b'W' => [255, 255, 255],
+                    b'C' => [255, 130, 160],
+                    _ => continue,
+                };
+                vdot(vx, cy + ry as i32, colour);
+            }
+        }
+    };
+
+    // High-speed squadron of Nyan Cats zooming across the filled rainbow bar!
+    const STRIDE: i32 = 28;
+    let scroll = (phase as i32 * 6).rem_euclid(STRIDE);
+    let mut idx = 0i32;
+    let mut cx = -CAT_W + scroll;
+    let squad_limit = (fill_vw - CAT_W * 2 - 4).max(0);
+    while cx < squad_limit {
+        let bob = (phase as i32 + idx) & 1;
+        stamp_cat(cx, cat_y_base + bob, (phase as usize) + (idx as usize), fill_vw.min(vw));
+        cx += STRIDE;
+        idx += 1;
+    }
+
+    // Lead Nyan Cat blasting right at the tip of the loading bar.
+    if fill_vw >= 4 {
+        let lead_x = (fill_vw - CAT_W + 2).clamp(0, (vw - CAT_W).max(0));
+        let lead_bob = (phase & 1) as i32;
+        stamp_cat(lead_x, cat_y_base + lead_bob, phase as usize, vw);
+    }
+}
+
+#[cfg(test)]
+mod nyan_tests {
+    use super::*;
+
+    #[test]
+    fn nyan_meter_renders_rainbow_and_cats_cleanly() {
+        let panel = Panel {
+            columns: 44,
+            rows: vec![
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        Span { column: 0, text: "Preparing shaders".into(), tone: Tone::Text },
+                        Span { column: 33, text: "5421 / 8000".into(), tone: Tone::Value },
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![Span { column: 0, text: "Loaded 5100  Skipped 221  New 100".into(), tone: Tone::Text }],
+                },
+                Row {
+                    band: Band::NyanMeter { filled: 46000, phase: 7, thick: 24 },
+                    spans: Vec::new(),
+                },
+            ],
+        };
+        let pic = raster(&panel, Look::corner(1.333));
+        assert!(pic.width > 400 && pic.height > 80);
+        // Verify bright rainbow red & Pop-Tart pink pixels exist in the output.
+        assert!(pic.pixels.iter().any(|&c| c == [255, 24, 40]));
+        assert!(pic.pixels.iter().any(|&c| c == [255, 153, 255]));
+        if let Ok(path) = std::env::var("LARP_NYAN_SHOT") {
+            let mut out = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+            for p in &pic.pixels {
+                out.extend_from_slice(p);
+            }
+            std::fs::write(path, out).expect("write nyan preview");
+        }
     }
 }
 
