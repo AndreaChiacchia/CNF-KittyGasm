@@ -81,6 +81,7 @@ enum ControlRow {
     InvertY,
     WheelInvert,
     VehicleAutoCenter,
+    KeyboardDriving,
     Bind(usize),
     ResetDefaults,
 }
@@ -92,6 +93,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::InvertY,
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
+        ControlRow::KeyboardDriving,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -563,7 +565,10 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving => 2,
         ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
@@ -581,6 +586,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::Auto => 1,
             mouse::AutoCenterMode::On => 2,
         },
+        ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
         ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
         ControlRow::Bind(_) => 0,
     }
@@ -595,6 +601,12 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
             control_on_off(idx).to_owned()
         }
+        ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
+            "menu.choice.off"
+        } else {
+            "menu.choice.on"
+        })
+        .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
             0 => larp_core::i18n::text("menu.choice.off").to_owned(),
             1 => larp_core::i18n::text("controls.auto_1_5s").to_owned(),
@@ -682,6 +694,22 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 (ui, log)
             })
         }
+        ControlRow::KeyboardDriving => {
+            let on = idx != 0;
+            mouse::set_keyboard_driving(on).map(|p| {
+                let value = control_on_off(idx);
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                let ui = larp_core::i18n::format(
+                    "controls.saved.keyboard_driving",
+                    &[&value, &file],
+                );
+                let log = format!(
+                    "Keyboard driving -> {} ({file}; takes effect after restart)",
+                    if on { "on" } else { "off" }
+                );
+                (ui, log)
+            })
+        }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 let file = p.file_name().unwrap_or_default().to_string_lossy();
@@ -708,6 +736,12 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             s.menu.note = Some(larp_core::i18n::format("controls.note.save_failed", &[&e]));
         }
     }
+}
+
+/// Changes keyboard driving from either menu style. The hook reads this
+/// preference at title startup, so the row is marked as restart-required.
+pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
+    apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
@@ -988,6 +1022,16 @@ fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) 
             },
             text("controls.about.vehicle_auto_center"),
         ),
+        ControlRow::KeyboardDriving => (
+            text("controls.keyboard_driving.label"),
+            on_off(mouse::keyboard_driving_wanted()),
+            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
+                "menu.when.now"
+            } else {
+                "controls.tag.restart"
+            },
+            text("controls.about.keyboard_driving"),
+        ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
             (
@@ -1031,10 +1075,10 @@ fn show_controls(s: &State) {
         let tag_text = larp_core::i18n::text(tag);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
-        let tag_tone = if tag == "controls.tag.env" {
-            Tone::Fixed
-        } else {
-            Tone::Now
+        let tag_tone = match tag {
+            "controls.tag.env" => Tone::Fixed,
+            "controls.tag.restart" => Tone::Later,
+            _ => Tone::Now,
         };
         if selected && s.menu.rebind.is_some() {
             spans.push(span(
