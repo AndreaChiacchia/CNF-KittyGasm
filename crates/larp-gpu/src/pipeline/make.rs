@@ -2012,7 +2012,7 @@ fn workers() -> bool {
         guard_start();
         let (steady, while_held) = worker_count();
         for i in 0..while_held {
-            running |= spawn_worker_slot(Some((i, steady)));
+            running |= spawn_worker_slot(i, steady);
         }
         running
     })
@@ -2021,11 +2021,7 @@ fn workers() -> bool {
 /// Starts one pipeline worker. A worker the driver's compiler crashes under
 /// never returns (see [`guard_start`]): `lost` replaces it with one of
 /// these.
-fn spawn_worker() -> bool {
-    spawn_worker_slot(None)
-}
-
-fn spawn_worker_slot(hold_limit: Option<(usize, usize)>) -> bool {
+fn spawn_worker_slot(index: usize, steady: usize) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
     if let Some(stack) = worker_stack() {
@@ -2039,9 +2035,7 @@ fn spawn_worker_slot(hold_limit: Option<(usize, usize)>) -> bool {
         let mut on_lesser: Option<bool> = None;
         let mut raised: Option<bool> = None;
         loop {
-            if let Some((index, steady)) = hold_limit
-                && leaves(index, steady, holding_input(), CRASH_CAP.load(Ordering::Relaxed))
-            {
+            if leaves(index, steady, holding_input(), CRASH_CAP.load(Ordering::Relaxed)) {
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
@@ -2084,7 +2078,7 @@ fn spawn_worker_slot(hold_limit: Option<(usize, usize)>) -> bool {
             {
                 // If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it.
-                let _compile = Compile::begin(slot, &p);
+                let _compile = Compile::begin(slot, &p, index, steady);
                 p.make();
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -2364,8 +2358,15 @@ static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLO
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// Keep the pool position when replacing a worker so both limits still apply.
+struct ActiveJob {
+    pipeline: Arc<Pending>,
+    index: usize,
+    steady: usize,
+}
+
 /// What each slot's worker is making. Never locked by the handler.
-static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+static ACTIVE_JOBS: Mutex<Vec<Option<ActiveJob>>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
@@ -2380,13 +2381,13 @@ struct Compile {
 }
 
 impl Compile {
-    fn begin(slot: usize, p: &Arc<Pending>) -> Compile {
+    fn begin(slot: usize, p: &Arc<Pending>, index: usize, steady: usize) -> Compile {
         if slot < MAX_SLOTS && guard_on() {
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if jobs.len() < MAX_SLOTS {
-                jobs.resize(MAX_SLOTS, None);
+                jobs.resize_with(MAX_SLOTS, || None);
             }
-            jobs[slot] = Some(p.clone());
+            jobs[slot] = Some(ActiveJob { pipeline: p.clone(), index, steady });
             COMPILING.set(true);
         }
         Compile { slot }
@@ -2533,7 +2534,7 @@ fn lost(slot: usize) {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
     };
-    let Some(p) = job else {
+    let Some(ActiveJob { pipeline: p, index, steady }) = job else {
         return;
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
@@ -2576,7 +2577,7 @@ fn lost(slot: usize) {
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished();
-    if !spawn_worker() {
+    if !leaves(index, steady, holding_input(), CRASH_CAP.load(Ordering::Relaxed)) && !spawn_worker_slot(index, steady) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
