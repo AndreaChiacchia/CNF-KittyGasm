@@ -64,6 +64,26 @@ pub fn pin_current_thread_to_lesser_cores() {
     imp::pin();
 }
 
+/// Binds the calling thread to the lesser cores (`true`, as
+/// [`pin_current_thread_to_lesser_cores`]) or back to every processor of
+/// the process (`false`). For a pool whose work is what the player waits on
+/// at some times (the pipeline workers while the cache is built) and
+/// background work at others. A no-op where there is no lesser class or
+/// the host refuses; never fails the caller.
+pub fn place_current_thread(on_lesser: bool) {
+    if on_lesser { imp::pin() } else { imp::unpin() }
+}
+
+/// `LARP_WORKER_PLACEMENT=always`: pools that may use every core at some
+/// times ([`place_current_thread`]) stay on the lesser cores throughout, as
+/// before that existed.
+pub fn placement_always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| {
+        std::env::var("LARP_WORKER_PLACEMENT").ok().as_deref().map(str::trim) == Some("always")
+    })
+}
+
 /// The lesser mask out of `(efficiency class, processors)` per core: every
 /// class below the fastest, or `None` where the host has one class (or no
 /// core names a processor).
@@ -199,6 +219,23 @@ mod imp {
             }
         }
     }
+
+    /// Binds the calling thread back to the process's processors (every
+    /// core it may use). Only where there is a lesser class to undo.
+    pub(super) fn unpin() {
+        if super::lesser_cores_mask().is_none() {
+            return;
+        }
+        // SAFETY: plain queries and a bind on this thread; a refusal leaves
+        // the thread where it was.
+        unsafe {
+            let (mut process_mask, mut system_mask) = (0usize, 0usize);
+            if GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) == 0 || process_mask == 0 {
+                return;
+            }
+            let _ = SetThreadAffinityMask(GetCurrentThread(), process_mask);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -208,6 +245,8 @@ mod imp {
     }
 
     pub(super) fn pin() {}
+
+    pub(super) fn unpin() {}
 }
 
 #[cfg(test)]

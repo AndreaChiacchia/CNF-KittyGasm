@@ -15085,6 +15085,14 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// The host GPU adapter's name as DXGI gives it ("AMD Radeon RX 9070 XT").
+    pub(crate) fn adapter_name(&self) -> Option<String> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').trim().to_owned())
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter

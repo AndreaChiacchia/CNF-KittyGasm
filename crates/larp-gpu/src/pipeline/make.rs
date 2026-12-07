@@ -1802,13 +1802,24 @@ fn worker_count() -> (usize, usize) {
             let mut workers = default;
             let mut while_held = hold_workers_for(logical, ram_gib);
             if amd_host() {
-                workers = workers.min(8);
-                while_held = while_held.min(8);
+                // The driver's compiler crashed under parallel load on RDNA 4 (RX 9070 XT, larp #208).
+                // Older Radeons keep the CPU and memory based count; any of them drops to the safe
+                // count after the guard catches a crash, for that run and for later runs on the
+                // same driver ([`amd_parallel_crash_recorded`]).
+                let rdna4 = amd_rdna4_host();
+                let crashed_before = amd_parallel_crash_recorded();
+                if rdna4 || crashed_before {
+                    workers = workers.min(AMD_SAFE_WORKERS);
+                    while_held = while_held.min(AMD_SAFE_WORKERS);
+                }
                 tracing::info!(
                     workers,
                     while_held,
                     logical,
-                    "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+                    rdna4,
+                    crashed_before,
+                    "host pipeline workers: AMD at most {AMD_SAFE_WORKERS} on RDNA 4 or after a compiler crash on this driver \
+                     (amdxc64, larp #208; LARP_PRELOAD_THREADS wins)"
                 );
             }
             (workers, while_held)
@@ -1868,9 +1879,86 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
+/// ([`hold_workers_for`]), once the hold is over, or one past `cap`
+/// ([`CRASH_CAP`], lowered after the AMD compiler crashed).
+fn leaves(index: usize, steady: usize, holding: bool, cap: usize) -> bool {
+    index >= cap || (index >= steady && !holding)
+}
+
+/// Pipeline workers an AMD host keeps where its compiler is known to crash
+/// under parallel load (RDNA 4, or a crash caught on this driver).
+const AMD_SAFE_WORKERS: usize = 8;
+
+/// The most numbered workers that stay: lowered to [`AMD_SAFE_WORKERS`]
+/// when the guard catches the AMD compiler crashing ([`lost`]).
+static CRASH_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Whether the host GPU is RDNA 4 (Radeon RX 9000 series, Radeon AI PRO
+/// R9000), where the driver's compiler crashed under parallel load (#208).
+fn amd_rdna4_host() -> bool {
+    static RDNA4: OnceLock<bool> = OnceLock::new();
+    *RDNA4.get_or_init(|| {
+        amd_host() && crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|n| is_rdna4_name(&n))
+    })
+}
+
+/// "AMD Radeon RX 9070 XT", "RX 9060 XT", "Radeon AI PRO R9700": RDNA 4.
+fn is_rdna4_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let numbers_after = |marker: &str| -> Vec<String> {
+        up.match_indices(marker)
+            .filter_map(|(at, m)| {
+                let digits: String = up[at + m.len()..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+                (!digits.is_empty()).then_some(digits)
+            })
+            .collect()
+    };
+    numbers_after("RX").iter().any(|d| d.len() == 4 && d.starts_with("90"))
+        || numbers_after("AI PRO R").iter().any(|d| d.len() == 4 && d.starts_with('9'))
+}
+
+/// A record, beside the pipeline blobs, of the AMD compiler crashing under
+/// parallel load: one [`warm_fingerprint`] per line, so a driver or
+/// translator update tries the full count again.
+const AMD_CRASH_FILE: &str = "amd-parallel-crash.txt";
+
+fn amd_parallel_crash_recorded() -> bool {
+    let fingerprint = warm_fingerprint();
+    super::blobs::dir()
+        .and_then(|d| std::fs::read_to_string(d.join(AMD_CRASH_FILE)).ok())
+        .is_some_and(|text| text.lines().any(|line| line.trim() == fingerprint))
+}
+
+fn record_amd_parallel_crash() {
+    use std::io::Write;
+    let Some(dir) = super::blobs::dir() else { return };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(AMD_CRASH_FILE)) {
+        let _ = writeln!(file, "{}", warm_fingerprint());
+    }
+}
+
+/// Pipelines made or loaded this run below which the cache counts as cold:
+/// the whole set is some 83,600.
+const WARM_PIPELINES: u64 = 20_000;
+
+/// Whether the pipeline workers use every core now rather than only a
+/// hybrid host's lesser ones: while the title is held at its menu or the
+/// cache is cold, compiling is what the player waits on, and pinning it to
+/// the E-cores left the P-cores idle (an i5-13600K made 35 cache files in
+/// 20 s on its 8 E-cores, 61 on every core). Past that, the workers go back
+/// to the lesser cores so the title keeps the better ones.
+/// `LARP_WORKER_PLACEMENT=always`: the lesser cores throughout; `off`: no
+/// placement at all.
+fn all_cores_now() -> bool {
+    all_cores_for(
+        larp_core::placement::placement_always(),
+        holding_input(),
+        super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed),
+    )
+}
+
+fn all_cores_for(always: bool, holding: bool, cached: u64) -> bool {
+    !always && (holding || cached < WARM_PIPELINES)
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -1950,19 +2038,34 @@ fn spawn_worker_slot(hold_limit: Option<(usize, usize)>) -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
-        // Compiles are background work beside the title's threads: on a hybrid
-        // host these workers run on the lesser cores (priority below unchanged).
-        larp_core::placement::pin_current_thread_to_lesser_cores();
+        // On a hybrid host these workers use every core while the cache is
+        // built and the lesser cores after ([`all_cores_now`], set per pipeline
+        // below; priority below unchanged).
+        let mut on_lesser: Option<bool> = None;
         let mut raised: Option<bool> = None;
         loop {
             if let Some((index, steady)) = hold_limit
-                && leaves(index, steady, holding_input())
+                && leaves(index, steady, holding_input(), CRASH_CAP.load(Ordering::Relaxed))
             {
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let asked = Instant::now();
             let p = next();
+            let lesser = !all_cores_now();
+            if on_lesser != Some(lesser) {
+                on_lesser = Some(lesser);
+                larp_core::placement::place_current_thread(lesser);
+                if lesser {
+                    static SAID: OnceLock<()> = OnceLock::new();
+                    let _ = SAID.get_or_init(|| {
+                        tracing::info!(
+                            cached = super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed),
+                            "host pipeline workers: cache warm, back on the lesser cores of a hybrid host (LARP_WORKER_PLACEMENT=always: always there)"
+                        );
+                    });
+                }
+            }
             // Below the title's own threads (loading, recording),
             // but not while it is held at its menu, where it has
             // little to do ([`raise_in_hold`]).
@@ -2446,6 +2549,14 @@ fn lost(slot: usize) {
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; LARP_COMPILER_GUARD=0: not caught)"
     );
+    if amd_host() && CRASH_CAP.swap(AMD_SAFE_WORKERS, Ordering::Relaxed) > AMD_SAFE_WORKERS {
+        // Fewer compiles side by side from here on, and from the start of later runs on this driver.
+        record_amd_parallel_crash();
+        tracing::warn!(
+            "host pipeline workers: AMD compiler crashed under parallel load; at most {AMD_SAFE_WORKERS} from now on, \
+             and on later runs with this driver ({AMD_CRASH_FILE} beside the pipeline blobs)"
+        );
+    }
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
     if !known
         && let Some(dir) = super::blobs::dir()
@@ -2773,6 +2884,42 @@ mod tests {
     }
 
     #[test]
+    fn rdna4_is_told_by_the_adapter_name() {
+        assert!(is_rdna4_name("AMD Radeon RX 9070 XT"));
+        assert!(is_rdna4_name("AMD Radeon RX 9060 XT"));
+        assert!(is_rdna4_name("Radeon RX9070"));
+        assert!(is_rdna4_name("AMD Radeon AI PRO R9700"));
+        assert!(!is_rdna4_name("AMD Radeon RX 6900 XT"));
+        assert!(!is_rdna4_name("AMD Radeon RX 7900 XTX"));
+        assert!(!is_rdna4_name("AMD Radeon RX 580"));
+        assert!(!is_rdna4_name("AMD Radeon(TM) Graphics"));
+        assert!(!is_rdna4_name("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn workers_use_every_core_while_held_or_cold_and_the_lesser_cores_after() {
+        // Cold cache or held at the menu: every core.
+        assert!(all_cores_for(false, false, 0));
+        assert!(all_cores_for(false, false, WARM_PIPELINES - 1));
+        assert!(all_cores_for(false, true, 80_000));
+        // Warm and playing: the lesser cores.
+        assert!(!all_cores_for(false, false, WARM_PIPELINES));
+        // LARP_WORKER_PLACEMENT=always: the lesser cores throughout.
+        assert!(!all_cores_for(true, true, 0));
+    }
+
+    #[test]
+    fn workers_past_the_crash_cap_leave_at_once() {
+        // No crash: only the hold's extra workers leave, once the hold ends.
+        assert!(!leaves(10, 9, true, usize::MAX));
+        assert!(leaves(10, 9, false, usize::MAX));
+        assert!(!leaves(3, 9, false, usize::MAX));
+        // After an AMD compiler crash: every numbered worker past the cap leaves, held or not.
+        assert!(leaves(8, 12, true, AMD_SAFE_WORKERS));
+        assert!(!leaves(7, 12, true, AMD_SAFE_WORKERS));
+    }
+
+    #[test]
     fn hold_priority_switch_parses() {
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
@@ -2794,10 +2941,10 @@ mod tests {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        assert!(!leaves(8, 9, false, usize::MAX));
+        assert!(!leaves(9, 9, true, usize::MAX));
+        assert!(leaves(9, 9, false, usize::MAX));
+        assert!(leaves(11, 9, false, usize::MAX));
     }
 
     #[test]
