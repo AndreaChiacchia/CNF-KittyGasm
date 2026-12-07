@@ -503,7 +503,8 @@ public partial class MainWindow : Window
         finally
         {
             _fsrDownloading = false;
-            if (!_running) PlayButton.IsEnabled = true;
+            // Play's own rules again (greyed out while the game is not found, see RefreshGameStatus).
+            if (!_running) RefreshGameStatus();
         }
     }
 
