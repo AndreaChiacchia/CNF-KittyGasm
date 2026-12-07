@@ -76,6 +76,15 @@ public partial class MainWindow : Window
                     });
                     break;
                 }
+                if (args[i] == "--test-ps-error")
+                {
+                    // Parses a captured PowerShell stderr file the way Play does; writes the message to <file>.parsed.txt
+                    verifyUi = true;
+                    var input = args[i + 1];
+                    File.WriteAllText(input + ".parsed.txt", (FirstPowerShellError(File.ReadAllText(input)) ?? "(none)") + Environment.NewLine);
+                    Close();
+                    break;
+                }
                 if (args[i] == "--test-hw")
                 {
                     verifyUi = true;
@@ -134,6 +143,7 @@ public partial class MainWindow : Window
         report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
         report.AppendLine("AntiLagBox:     " + CheckHit(RootCanvas, AntiLagBox));
         report.AppendLine("GameStatusPill: " + CheckHit(RootCanvas, GameStatusPill));
+        report.AppendLine("GameStatus:     " + GameStatusText.Text + " | missing: " + string.Join(", ", GameSetup.MissingInstallFiles()) + " | root: " + CnfRoot);
         var playBottom = PlayButton.TransformToAncestor(RootCanvas).Transform(new Point(0, PlayButton.ActualHeight)).Y;
         report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=852, belly inner bottom~816)");
         File.WriteAllText(Path.ChangeExtension(pngPath, ".txt"), report.ToString());
@@ -252,6 +262,19 @@ public partial class MainWindow : Window
 
     private bool RefreshGameStatus()
     {
+        var missing = GameSetup.MissingInstallFiles();
+        if (missing.Count > 0)
+        {
+            // The install itself is incomplete: say so first, the game paths do not matter yet.
+            GameStatusText.Text = "✕ Install Incomplete";
+            GameStatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            GameStatusPill.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2A1320"));
+            GameStatusPill.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7F1D3A"));
+            GameStatusPill.ToolTip = $"Missing from {CnfRoot}:\n  " + string.Join("\n  ", missing) + "\n\nClick for how to fix it.";
+            PlayButton.IsEnabled = !_running && !_updating; // Play explains the problem instead of doing nothing
+            return false;
+        }
+
         var paths = GameSetup.Load();
         var ok = GameSetup.IsReady(paths);
         GameStatusText.Text = ok ? "✓ Game Ready" : "✕ Game Not Found";
@@ -271,7 +294,50 @@ public partial class MainWindow : Window
     private void GameStatusPill_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true; // keep the kitty torso from starting a window drag
-        OpenGameSetup();
+        var missing = GameSetup.MissingInstallFiles();
+        if (missing.Count > 0) ShowInstallIncomplete(missing);
+        else OpenGameSetup();
+    }
+
+    private void ShowInstallIncomplete(List<string> missing)
+    {
+        StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+        StatusText.Text = "Install incomplete: " + string.Join(", ", missing) + " missing.";
+        var answer = MessageBox.Show(
+            "CNF-KittyGasm is not fully installed in:\n" + CnfRoot + "\n\n" +
+            "Missing:\n  " + string.Join("\n  ", missing) + "\n\n" +
+            "This usually means only CnfLauncher.exe or the update zip was copied here, without the full package. " +
+            "(The launcher uses its own folder when it has a bin\\launch.ps1 next to it, otherwise %LOCALAPPDATA%\\CNF-Larp.)\n\n" +
+            "To fix it: download CNF-KittyGasm-vX.Y.Z-FULL.zip from the latest release, extract it, " +
+            "and start CnfLauncher.exe from the extracted CNF-Larp folder.\n\n" +
+            "Open the download page now?",
+            "CNF-KittyGasm — Install Incomplete",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (answer == MessageBoxResult.Yes)
+        {
+            try { Process.Start(new ProcessStartInfo(Updater.ReleasesPageUrl + "/latest") { UseShellExecute = true }); } catch { }
+        }
+    }
+
+    /// <summary>The message of a PowerShell error as written to stderr, without its "At line" / "+ ..." detail.</summary>
+    private static string? FirstPowerShellError(string? stderr)
+    {
+        if (string.IsNullOrWhiteSpace(stderr)) return null;
+        var lines = new List<string>();
+        foreach (var raw in stderr.Replace("\r\n", "\n").Split('\n'))
+        {
+            var t = raw.Trim();
+            if (t.Length == 0) { if (lines.Count > 0) break; continue; }
+            if (t.StartsWith("At ", StringComparison.Ordinal) || t.StartsWith("+", StringComparison.Ordinal)) break;
+            lines.Add(t);
+            if (lines.Count == 4) break;
+        }
+        var msg = string.Join(" ", lines);
+        // "C:\path\launch.ps1 : message" -> "message"
+        var cut = msg.IndexOf(".ps1 : ", StringComparison.OrdinalIgnoreCase);
+        if (cut > 0) msg = msg[(cut + 7)..];
+        return msg.Length > 600 ? msg[..600] + "…" : msg;
     }
 
     private bool OpenGameSetup()
@@ -418,6 +484,15 @@ public partial class MainWindow : Window
     {
         if (_running) return;
 
+        // Without the package's own scripts and larp.exe nothing can start: explain instead of failing silently.
+        var missingFiles = GameSetup.MissingInstallFiles();
+        if (missingFiles.Count > 0)
+        {
+            RefreshGameStatus();
+            ShowInstallIncomplete(missingFiles);
+            return;
+        }
+
         // The game may have moved since the launcher opened: ask again instead of failing inside launch.ps1.
         if (!RefreshGameStatus() && !OpenGameSetup()) return;
         var game = GameSetup.Load();
@@ -450,6 +525,7 @@ public partial class MainWindow : Window
             + (GameSetup.EnsureLaunchScriptSupportsGameExe() ? $" -GameExe \"{game.GameExe}\"" : "");
 
         int? crashCode = null;
+        string? launchError = null;
         try
         {
             var psi = new ProcessStartInfo
@@ -458,16 +534,24 @@ public partial class MainWindow : Window
                 Arguments = psArgs,
                 WorkingDirectory = CnfRoot,
                 UseShellExecute = false,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                // launch.ps1 throws a readable message (bad options.ini line, game not found, ...) when it
+                // cannot start the game; without this it went nowhere and Play looked like it did nothing.
+                RedirectStandardError = true
             };
 
             _clockTick?.Pause(this);
             WindowState = WindowState.Minimized;
 
+            var launchedAt = DateTime.Now.AddSeconds(-2);
+            int exitCode = 0;
+            Task<string>? stderrTask = null;
             using var proc = Process.Start(psi);
             if (proc != null)
             {
+                stderrTask = proc.StandardError.ReadToEndAsync();
                 await proc.WaitForExitAsync();
+                exitCode = proc.ExitCode;
             }
 
             // If the user triggered F10 -> Restart, a newly spawned larp.exe may still be running.
@@ -477,10 +561,25 @@ public partial class MainWindow : Window
                 await Task.Delay(1500);
             }
 
-            var titleCode = BugReporter.TryReadTitleExitCode(PlayLog);
-            if (titleCode is int c && c != 0)
+            // launch.ps1 writes logs\play.log only once larp.exe starts. A failure with no fresh play.log
+            // means the game never started: show launch.ps1's own message, not a stale crash code.
+            var gameStarted = File.Exists(PlayLog) && File.GetLastWriteTime(PlayLog) >= launchedAt;
+            if (exitCode != 0 && !gameStarted)
             {
-                crashCode = c;
+                string? stderr = null;
+                if (stderrTask != null && await Task.WhenAny(stderrTask, Task.Delay(2000)) == stderrTask)
+                {
+                    stderr = stderrTask.Result;
+                }
+                launchError = FirstPowerShellError(stderr) ?? $"launch.ps1 stopped with exit code {exitCode}.";
+            }
+            else
+            {
+                var titleCode = BugReporter.TryReadTitleExitCode(PlayLog);
+                if (titleCode is int c && c != 0)
+                {
+                    crashCode = c;
+                }
             }
         }
         catch (Exception ex)
@@ -499,7 +598,12 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
             Activate();
             _clockTick?.Resume(this);
-            if (crashCode is int code)
+            if (launchError != null)
+            {
+                StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+                StatusText.Text = "The game did not start: " + launchError;
+            }
+            else if (crashCode is int code)
             {
                 StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
                 StatusText.Text = $"Game exited unexpectedly ({BugReporter.FormatExitCode(code)}) — click Bug to package redacted logs.";
@@ -511,7 +615,18 @@ public partial class MainWindow : Window
             }
         }
 
-        if (crashCode is int failedCode)
+        if (launchError != null)
+        {
+            MessageBox.Show(
+                "The game did not start.\n\n" + launchError + "\n\n" +
+                "Install folder: " + CnfRoot + "\n" +
+                "Settings like the game folder, frame rate, resolution and stream budget live in options.ini there; " +
+                "click the game status badge to pick the game folder again.",
+                "CNF-KittyGasm — Could Not Start",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        else if (crashCode is int failedCode)
         {
             var ask = MessageBox.Show(
                 $"GTA VI exited unexpectedly with code {BugReporter.FormatExitCode(failedCode)}.\n\n" +

@@ -22,6 +22,16 @@ internal static class GameSetup
 
     private const string PatchMarker = "# CnfLauncher: -GameExe picks the game executable";
 
+    /// <summary>The files every install needs beside the launcher; launch.ps1 cannot start the game without them.</summary>
+    public static readonly string[] RequiredInstallFiles =
+    {
+        @"bin\launch.ps1", @"bin\options.ps1", @"bin\libraries.ps1", @"bin\larp.exe"
+    };
+
+    /// <summary>Required install files that are not in the launcher's install folder.</summary>
+    public static List<string> MissingInstallFiles() =>
+        RequiredInstallFiles.Where(f => !File.Exists(Path.Combine(MainWindow.CnfRoot, f))).ToList();
+
     public static GamePaths Load()
     {
         var dir = ReadKey(OptionsIni, "game_dir") ?? "";
