@@ -11,6 +11,7 @@
 #     hold: configure.cmd, series-x/-s.cmd, bin\configure.ps1, options.ps1, libraries.ps1, launch.ps1,
 #     the runtime and D3D12 DLLs, bindings.ini, README.txt, the blank options.ini, START-HERE.txt,
 #     LICENSE, and the set of replacement shaders players have been running.
+#   - tools\release\START-HERE.txt, if there: replaces the previous package's START-HERE.txt.
 #   - LarpExe (default target\release\larp.exe): build it with tools\build-release.ps1 first.
 #   - ShaderDir (default target\shader-replace): the compiled shaders from that same build. Each shipped
 #     replacement is taken from here, with its heap-2097152 twin. On AMD, larp.exe only uses the
@@ -79,6 +80,10 @@ foreach ($k in $plumbing.Keys) {
 $files['bin/larp.exe'] = [IO.File]::ReadAllBytes((Resolve-Path $LarpExe).Path)
 $files['CnfLauncher.exe'] = [IO.File]::ReadAllBytes((Resolve-Path $LauncherExe).Path)
 $files['BUILD.txt'] = [Text.Encoding]::ASCII.GetBytes("CNF-KittyGasm $tag ($Commit) - bin\larp.exe")
+# START-HERE.txt: tools\release\START-HERE.txt when the repository has it (the text players read first),
+# else the previous package's; either way its version numbers become this release's.
+$startHere = Join-Path $repo 'tools\release\START-HERE.txt'
+if (Test-Path -LiteralPath $startHere) { $files['START-HERE.txt'] = [IO.File]::ReadAllBytes($startHere) }
 if ($files.Contains('START-HERE.txt')) {
     $text = [Text.Encoding]::ASCII.GetString($files['START-HERE.txt']) -replace 'v\d+\.\d+\.\d+', $tag
     $files['START-HERE.txt'] = [Text.Encoding]::ASCII.GetBytes($text)

@@ -1,0 +1,19 @@
+CNF-KittyGasm v1.0.9 - FULL package (first install)
+
+No game files are included. You need your own legally owned copy of the game.
+
+1. Extract this zip anywhere (for example C:\Games\). It makes a CNF-Larp folder.
+2. Open CNF-Larp\CnfLauncher.exe.
+3. The Game Setup window opens first: pick your game folder (the one with
+   game_scarlett_master.exe). The executable fills in automatically. Save & Continue.
+4. AMD FSR (upscaling and frame generation, any GPU): if an FSR setting is picked and
+   AMD's files are not installed yet, the launcher says so and offers "Get AMD FSR"
+   (about 87 MB, AMD's signed files from AMD's own GitHub, checked before use).
+   Pressing Play asks too. Without them the game uses its own upscaler.
+5. NVIDIA RTX only: run configure.cmd once. It downloads NVIDIA DLSS / Streamline from
+   NVIDIA's own GitHub repositories and sets the driver's shader heap. (It can also
+   fetch AMD FSR, the same files the launcher offers.)
+6. Press Play in the launcher. The first launch builds the shader cache and takes a while.
+
+Updating later: use the Update button in the launcher, or extract the
+CNF-KittyGasm-vX.Y.Z-update.zip into this CNF-Larp folder.
