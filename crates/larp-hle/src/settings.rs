@@ -349,7 +349,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::WeatherFix => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -404,6 +404,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::WeatherFix => crate::weatherfix::set(value.is_none_or(|v| v >= 0.5)),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -471,6 +472,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language
         | Target::FirstPerson
+        | Target::WeatherFix
         | Target::ScreenEffect(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -908,6 +910,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+        | Target::WeatherFix
             | Target::ScreenEffect(_)
             | Target::Language => None,
         }
@@ -956,6 +959,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+        | Target::WeatherFix
             | Target::ScreenEffect(_)
             | Target::Language => {}
         }

@@ -80,7 +80,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Display",
         &[
             ("Window & Output", &["+display_mode", "resolution", "+stretch", "*console"]),
-            ("Picture & HUD", &["exposure", "gamma", "first_person", "hud_scale", "hud_placement", "language"]),
+            ("Picture & HUD", &["exposure", "gamma", "first_person", "weather_fix", "hud_scale", "hud_placement", "language"]),
             ("Camera Effects", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "depth_of_field", "vignette", "aim_vignette", "dark_edges"]),
         ],
     ),

@@ -59,6 +59,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Story-driven season cycle and stale weather lock fix
+    /// (`larp_hle::weatherfix`): 0 off, 1 on (default on).
+    WeatherFix,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -92,6 +95,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::WeatherFix => Some("on"),
             Target::ScreenEffect(_) => Some("on"),
         }
     }
@@ -114,6 +118,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::WeatherFix
             | Target::ScreenEffect(_)
             | Target::Language => false,
         }
@@ -498,6 +503,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Dynamic weather fix",
+        about: "Fixes stuck sunny weather so seasons, rain, storms, and hurricanes follow story progress, and clears stale weather locks. Build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",
