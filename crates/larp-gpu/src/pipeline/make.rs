@@ -1777,8 +1777,7 @@ fn next() -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// On AMD the default is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (larp #208). An explicit
+/// On AMD a recorded driver compiler crash caps the default at 8 (larp #208). An explicit
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins and
 /// sets one count for both: `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -1802,13 +1801,9 @@ fn worker_count() -> (usize, usize) {
             let mut workers = default;
             let mut while_held = hold_workers_for(logical, ram_gib);
             if amd_host() {
-                // The driver's compiler crashed under parallel load on RDNA 4 (RX 9070 XT, larp #208).
-                // Older Radeons keep the CPU and memory based count; any of them drops to the safe
-                // count after the guard catches a crash, for that run and for later runs on the
-                // same driver ([`amd_parallel_crash_recorded`]).
                 let rdna4 = amd_rdna4_host();
                 let crashed_before = amd_parallel_crash_recorded();
-                if rdna4 || crashed_before {
+                if crashed_before {
                     workers = workers.min(AMD_SAFE_WORKERS);
                     while_held = while_held.min(AMD_SAFE_WORKERS);
                 }
@@ -1818,7 +1813,7 @@ fn worker_count() -> (usize, usize) {
                     logical,
                     rdna4,
                     crashed_before,
-                    "host pipeline workers: AMD at most {AMD_SAFE_WORKERS} on RDNA 4 or after a compiler crash on this driver \
+                    "host pipeline workers: AMD uses CPU/RAM defaults until a compiler crash on this driver (fallback: {AMD_SAFE_WORKERS}) \
                      (amdxc64, larp #208; LARP_PRELOAD_THREADS wins)"
                 );
             }
@@ -1886,7 +1881,7 @@ fn leaves(index: usize, steady: usize, holding: bool, cap: usize) -> bool {
 }
 
 /// Pipeline workers an AMD host keeps where its compiler is known to crash
-/// under parallel load (RDNA 4, or a crash caught on this driver).
+/// under parallel load on the current driver.
 const AMD_SAFE_WORKERS: usize = 8;
 
 /// The most numbered workers that stay: lowered to [`AMD_SAFE_WORKERS`]
