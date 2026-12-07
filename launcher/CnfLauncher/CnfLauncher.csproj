@@ -11,4 +11,11 @@
     <AssemblyTitle>GTA VI — CNF-KittyGasm</AssemblyTitle>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
   </PropertyGroup>
+  <!-- Release builds carry no build-machine paths: no debug symbols, and any source path mapped to a neutral name. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=CnfLauncher</PathMap>
+  </PropertyGroup>
 </Project>

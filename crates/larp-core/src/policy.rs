@@ -10,12 +10,6 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".larp-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
-    // crates/larp-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -32,22 +26,16 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every larp source tree.
 ///
-/// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// `path` does not have to exist yet. It is refused when any of its
+/// ancestors contains the [`ROOT_MARKER`] file, which catches the source tree
+/// this binary was built from as well as any other clone or copy of it.
+///
+/// (There used to be a first check against the build tree's path, taken from
+/// `CARGO_MANIFEST_DIR` at compile time. It only fired when that folder held
+/// the marker, which the marker walk below catches too, and it baked the build
+/// machine's folder into every release binary, so it is gone.)
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
-
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
