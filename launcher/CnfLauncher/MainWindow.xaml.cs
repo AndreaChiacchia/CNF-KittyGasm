@@ -96,6 +96,29 @@ public partial class MainWindow : Window
                     Close();
                     break;
                 }
+                if (args[i] == "--test-fsr")
+                {
+                    // Checks bin\fsr, downloads what is missing the way the button does, checks again; reports to <file>.
+                    verifyUi = true;
+                    var outPath = args[i + 1];
+                    _ = Task.Run(async () =>
+                    {
+                        var sb = new StringBuilder();
+                        sb.AppendLine("root=" + CnfRoot);
+                        sb.AppendLine("missing_before=" + string.Join(",", FsrLibraries.Missing(CnfRoot)));
+                        try
+                        {
+                            var last = -1;
+                            await FsrLibraries.DownloadMissingAsync(CnfRoot, new Progress<int>(p => last = p));
+                            sb.AppendLine("download=ok");
+                        }
+                        catch (Exception ex) { sb.AppendLine("download=failed: " + ex.Message); }
+                        sb.AppendLine("missing_after=" + string.Join(",", FsrLibraries.Missing(CnfRoot)));
+                        File.WriteAllText(outPath, sb.ToString());
+                        Dispatcher.Invoke(Close);
+                    });
+                    break;
+                }
                 if (args[i] == "--test-hw")
                 {
                     verifyUi = true;
@@ -405,6 +428,100 @@ public partial class MainWindow : Window
         var isOff = tag.StartsWith("off:", StringComparison.OrdinalIgnoreCase);
         FrameGenBox.IsEnabled = !isOff;
         if (isOff) SelectTag(FrameGenBox, "off", "off");
+        RefreshFsrNotice();
+    }
+
+    private void FrameGenBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_loading) RefreshFsrNotice();
+    }
+
+    // ---- AMD FSR files (bin\fsr) -------------------------------------------------------------------------------
+    // The package does not carry AMD's FidelityFX DLLs. Without them an FSR choice silently runs the game's own
+    // upscaler, so the launcher says so and offers the same verified download configure.cmd does.
+
+    private bool _fsrDownloading;
+
+    /// <summary>Whether the picked settings use AMD FSR (an FSR 4 upscaler mode or FSR frame generation).</summary>
+    private bool FsrWanted()
+    {
+        if (UpscalerBox == null || FrameGenBox == null) return false;
+        var up = SelectedTag(UpscalerBox);
+        if (up.StartsWith("fsr:", StringComparison.OrdinalIgnoreCase)) return true;
+        return SelectedTag(FrameGenBox) == "fsr2x" && !up.StartsWith("off:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Shows the warning and download button in place of the status line while FSR is picked and missing.</summary>
+    private void RefreshFsrNotice()
+    {
+        if (FsrNotice == null) return;
+        // (Not over a crash message: the Bug hint after a crash stays readable.)
+        var show = _fsrDownloading
+            || (!_running && _lastCrashExitCode == null && FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0);
+        FsrNotice.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        StatusText.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        if (show && !_fsrDownloading)
+        {
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+            FsrNoticeText.Text = "⚠ AMD FSR isn't installed — the game will use its own upscaler.";
+            FsrDownloadButton.Content = $"⬇ Get AMD FSR ({FsrLibraries.DownloadSize})";
+            FsrDownloadButton.IsEnabled = true;
+        }
+    }
+
+    private async void FsrDownloadButton_Click(object sender, RoutedEventArgs e) => await DownloadFsrAsync();
+
+    /// <summary>Downloads AMD's FSR files into bin\fsr. True once all of them are there and verified.</summary>
+    private async Task<bool> DownloadFsrAsync()
+    {
+        if (_fsrDownloading) return false;
+        _fsrDownloading = true;
+        PlayButton.IsEnabled = false;
+        FsrDownloadButton.IsEnabled = false;
+        RefreshFsrNotice();
+        FsrNoticeText.Foreground = (Brush)FindResource("TextMuted");
+        FsrNoticeText.Text = "Downloading AMD FSR from AMD's GitHub… 0%";
+        try
+        {
+            var progress = new Progress<int>(p => FsrNoticeText.Text = $"Downloading AMD FSR from AMD's GitHub… {p}%");
+            await FsrLibraries.DownloadMissingAsync(CnfRoot, progress);
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = "✓ AMD FSR installed (upscaler 4.1.2, frame generation 4.0.2) — checked against AMD's files.";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            FsrNoticeText.Text = "✕ AMD FSR download failed: " + ex.Message.Split('\n')[0];
+            FsrDownloadButton.Content = "↻ Try again";
+            return false;
+        }
+        finally
+        {
+            _fsrDownloading = false;
+            if (!_running) PlayButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// Before Play: FSR picked but its files missing. Yes downloads them first, No plays on the game's own upscaler,
+    /// Cancel goes back. True to go on with Play.
+    /// </summary>
+    private async Task<bool> EnsureFsrBeforePlayAsync()
+    {
+        if (!FsrWanted() || FsrLibraries.Missing(CnfRoot).Count == 0) return true;
+        var answer = MessageBox.Show(
+            "AMD FSR is picked in your settings, but its files aren't installed, so the game would use its own upscaler instead.\n\n" +
+            $"Download AMD FSR now? ({FsrLibraries.DownloadSize}, AMD's signed files from AMD's own GitHub, checked before use)\n\n" +
+            "Yes — download, then play\nNo — play without FSR\nCancel — go back",
+            "CNF-KittyGasm — AMD FSR", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+        if (answer == MessageBoxResult.Cancel) return false;
+        if (answer == MessageBoxResult.No) return true;
+        return await DownloadFsrAsync();
     }
 
     private void SaveToDisk()
@@ -540,6 +657,9 @@ public partial class MainWindow : Window
         if (!RefreshGameStatus() && !OpenGameSetup()) return;
         var game = GameSetup.Load();
 
+        // FSR picked without AMD's files: offer the download instead of silently running the game's own upscaler.
+        if (!await EnsureFsrBeforePlayAsync()) return;
+
         try
         {
             SaveToDisk();
@@ -557,6 +677,7 @@ public partial class MainWindow : Window
         BugButton.IsEnabled = false;
         AutoConfigButton.IsEnabled = false;
         PlayButton.Content = "Running GTA VI…";
+        RefreshFsrNotice();
         StatusText.Foreground = (Brush)FindResource("TextMuted");
         StatusText.Text = IsPipelineCacheCold(out var cachedPipelines)
             ? $"Game is running. Building the shader cache with all CPU cores ({cachedPipelines:N0} of ~{WarmPipelineCount:N0} pipelines) — the first runs stutter more."

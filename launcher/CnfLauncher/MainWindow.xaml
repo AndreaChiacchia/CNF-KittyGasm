@@ -291,7 +291,7 @@
                                         <!-- Row 2 -->
                                         <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,0,9">
                                             <TextBlock Text="FRAME GENERATION" Style="{StaticResource FieldLabel}"/>
-                                            <ComboBox x:Name="FrameGenBox" Style="{StaticResource DarkComboBox}">
+                                            <ComboBox x:Name="FrameGenBox" Style="{StaticResource DarkComboBox}" SelectionChanged="FrameGenBox_SelectionChanged">
                                                 <ComboBoxItem Tag="off" Content="Off (Native Frames)"/>
                                                 <ComboBoxItem Tag="fsr2x" Content="AMD FSR 2x Frame Gen"/>
                                             </ComboBox>
@@ -387,6 +387,28 @@
                                            TextTrimming="CharacterEllipsis"
                                            HorizontalAlignment="Center"
                                            Margin="0,4,0,8"/>
+
+                                <!-- AMD FSR files missing: shown in place of the status line (FsrLibraries) -->
+                                <StackPanel x:Name="FsrNotice"
+                                            Grid.Row="2"
+                                            Orientation="Horizontal"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
+                                            Margin="0,0,0,4"
+                                            Visibility="Collapsed">
+                                    <TextBlock x:Name="FsrNoticeText"
+                                               Text="⚠ AMD FSR isn't installed — the game will use its own upscaler."
+                                               FontSize="11"
+                                               Foreground="#FDE047"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,10,0"/>
+                                    <Button x:Name="FsrDownloadButton"
+                                            Content="⬇ Get AMD FSR"
+                                            Padding="10,3"
+                                            FontSize="11"
+                                            Style="{StaticResource SecondaryButton}"
+                                            Click="FsrDownloadButton_Click"/>
+                                </StackPanel>
 
                                 <!-- Action Buttons -->
                                 <Grid Grid.Row="3">
