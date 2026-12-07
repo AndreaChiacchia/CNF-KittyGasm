@@ -2051,7 +2051,7 @@ fn plan_discard(
     count: u32,
     total: u32,
     region_is_null: bool,
-    has_rects: bool,
+    _has_rects: bool,
 ) -> Vec<DiscardStep> {
     if count == 0 || first >= total || count > total - first {
         return Vec::new();
@@ -2064,18 +2064,14 @@ fn plan_discard(
                 whole: region_is_null,
             }];
         }
-        if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
-            let barriers = discard_subresource_ranges(first, count, total)
-                .into_iter()
-                .map(|sub| (sub, layout))
-                .collect();
-            return vec![DiscardStep::Barriers(barriers)];
-        }
+        // Never wipe non-writable / read-only layouts (`SHADER_RESOURCE`,
+        // `DEPTH_STENCIL_READ`, `COMMON`) via `LAYOUT_UNDEFINED` barriers:
+        // `DiscardResource` is an optional optimization hint, and discarding
+        // readable subresources can zero out live lighting/GI/depth metadata.
         return Vec::new();
     }
 
     let mut steps = Vec::new();
-    let mut barriers = Vec::new();
     let mut run: Option<(u32, u32)> = None;
     for s in first..first + count {
         let Some(layout) = layouts.layout_of(s) else {
@@ -2086,17 +2082,12 @@ fn plan_discard(
                 Some((start, len)) => Some((start, len + 1)),
                 None => Some((s, 1)),
             };
-        } else {
-            if let Some((start, len)) = run.take() {
-                steps.push(DiscardStep::Api {
-                    first: start,
-                    count: len,
-                    whole: false,
-                });
-            }
-            if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
-                barriers.push(([s, 0, 0, 0, 0, 0], layout));
-            }
+        } else if let Some((start, len)) = run.take() {
+            steps.push(DiscardStep::Api {
+                first: start,
+                count: len,
+                whole: false,
+            });
         }
     }
     if let Some((start, len)) = run {
@@ -2105,9 +2096,6 @@ fn plan_discard(
             count: len,
             whole: false,
         });
-    }
-    if !barriers.is_empty() {
-        steps.push(DiscardStep::Barriers(barriers));
     }
     steps
 }
@@ -3273,17 +3261,12 @@ mod discard_and_uav_tests {
         );
 
         // Plane 1 (stencil, 6..12) moved to common while plane 0 (depth, 0..6) stays DEPTH_STENCIL_WRITE.
+        // Only writable subresources are discarded; non-writable layouts are never wiped via LAYOUT_UNDEFINED.
         layouts.apply(shape, [0, 3, 0, 2, 1, 1], crate::barriers::LAYOUT_COMMON);
-        assert_eq!(
-            plan_discard(&layouts, 6, 6, total, false, false),
-            vec![DiscardStep::Barriers((6..12).map(|s| ([s, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON)).collect())]
-        );
+        assert!(plan_discard(&layouts, 6, 6, total, false, false).is_empty());
         assert_eq!(
             plan_discard(&layouts, 0, total, total, true, false),
-            vec![
-                DiscardStep::Api { first: 0, count: 6, whole: false },
-                DiscardStep::Barriers((6..12).map(|s| ([s, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON)).collect()),
-            ]
+            vec![DiscardStep::Api { first: 0, count: 6, whole: false }]
         );
     }
 

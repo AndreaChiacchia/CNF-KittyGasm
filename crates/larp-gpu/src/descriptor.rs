@@ -475,11 +475,16 @@ impl View {
     pub(crate) fn is_buffer(&self) -> bool {
         const BUFFER: u32 = 1;
         match self {
-            // A view of a texture the title placed has its host texture
-            // whenever its record is there: the registry's
-            // (`crate::texevents`), or the texture at its memory
-            // (`host::placed_texture`). Its slot is made at the write.
-            View::Placed(_, resource, _) => resource[0] == BUFFER,
+            // A shader view of a texture the title placed has its host
+            // texture whenever its record is there: the registry's
+            // (`crate::texevents`), or the texture of the object at its
+            // memory (`host::placed_texture`), whose bytes come at that
+            // object's statements or from the card. Keep placed texture
+            // UAVs out of the un-aliased placed-texture staging path so
+            // compute writes can never split from SRV reads at the same
+            // GPU address (`ClearUnorderedAccessView` resolves placed UAVs
+            // explicitly via `host::placed_texture`).
+            View::Placed(unordered, resource, _) => *unordered || resource[0] == BUFFER,
             View::Constant(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()

@@ -378,7 +378,7 @@ fn discard_texture_barriers(resource: *mut core::ffi::c_void, subs: &[([u32; 6],
     subs.iter()
         .filter(|&&(_, layout)| layout != LAYOUT_UNDEFINED)
         .map(|&(sub, layout)| Texture {
-            sync: [SYNC_NONE, SYNC_ALL],
+            sync: [SYNC_ALL, SYNC_ALL],
             access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
             layout: [LAYOUT_UNDEFINED, layout],
             resource,
@@ -421,7 +421,7 @@ mod discard_tests {
         assert_eq!(barriers.len(), 2);
         assert_eq!(barriers[0].layout, [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE]);
         assert_eq!(barriers[0].access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]);
-        assert_eq!(barriers[0].sync, [SYNC_NONE, SYNC_ALL]);
+        assert_eq!(barriers[0].sync, [SYNC_ALL, SYNC_ALL]);
         assert_eq!(barriers[0].sub, [1, 0, 0, 0, 0, 0]);
         assert_eq!(barriers[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_READ]);
         assert_eq!(barriers[1].sub, [2, 0, 0, 0, 0, 0]);

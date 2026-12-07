@@ -3678,8 +3678,9 @@ fn same_uav_texture(written: &ResourceDesc, view_res: &ResourceDesc) -> bool {
 
 /// Resolves the resource for a placed texture UAV at `address` with resource
 /// description `desc`: reuses a matching UAV-enabled title texture at `address`
-/// if present, otherwise creates or returns the placed texture ensuring
-/// `ALLOW_UNORDERED_ACCESS`.
+/// (`TARGETS_AT` or `ADDRESSED`), refuses to fabricate a split/orphaned copy
+/// when another title texture already owns `address`, and otherwise creates or
+/// returns the placed texture ensuring `ALLOW_UNORDERED_ACCESS`.
 pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if address == 0 {
         return None;
@@ -3689,6 +3690,7 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if read.dimension == BUFFER {
         return None;
     }
+    let mut existing_at_addr = false;
     {
         let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         if let Some(&written) = targets.get(&address) {
@@ -3696,7 +3698,27 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             if same_uav_texture(&resource(written).desc, &read) {
                 return Some(written);
             }
+            existing_at_addr = true;
         }
+    }
+    {
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(objects) = addressed.get(&address) {
+            for &obj in objects {
+                let obj = obj as This;
+                if same_uav_texture(&resource(obj).desc, &read) {
+                    return Some(obj);
+                }
+            }
+            if !objects.is_empty() {
+                existing_at_addr = true;
+            }
+        }
+    }
+    // Never create a detached placed host copy over an existing title texture
+    // at `address`: writes to an orphan copy would be invisible to SRV reads.
+    if existing_at_addr {
+        return None;
     }
     const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
     let mut uav_desc = *desc;
