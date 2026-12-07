@@ -737,6 +737,9 @@ public partial class MainWindow : Window
         var intro = isFirstRun
             ? "First-time setup detected! CNF-KittyGasm scanned your PC hardware and monitor:"
             : "Detected PC hardware and monitor:";
+        var unsupportedGpu = HardwareAdvisor.UnsupportedGpuReason(hw.Vendor, hw.GpuName);
+        if (unsupportedGpu != null)
+            intro = $"⚠ {hw.GpuName} is not supported by CNF-KittyGasm (it needs a DirectX 12 Ultimate GPU) — see the first note below.\n\n" + intro;
 
         var msg =
             $"{intro}\n\n" +
@@ -749,7 +752,7 @@ public partial class MainWindow : Window
             msg,
             "CNF-KittyGasm — Hardware Auto-Configure",
             MessageBoxButton.YesNo,
-            MessageBoxImage.Information);
+            unsupportedGpu != null ? MessageBoxImage.Warning : MessageBoxImage.Information);
 
         if (answer != MessageBoxResult.Yes) return;
 
@@ -831,7 +834,27 @@ public partial class MainWindow : Window
                 Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 9070 XT", 16),
                 DisplayWidth = 3440, DisplayHeight = 1440, DisplayRefreshHz = 165, DisplayScalePercent = 100
             }, false),
+            Profile("GTX 1080 Ti (11GB) + Ryzen 7 5800X @ 1440p 144Hz (unsupported)", "AMD Ryzen 7 5800X 8-Core Processor", 8, 16, 32, "NVIDIA GeForce GTX 1080 Ti", GpuVendor.Nvidia, 11, 2560, 1440, 144),
+            Profile("GTX 1660 Super (6GB) @ 1080p 60Hz (unsupported)", "Intel(R) Core(TM) i5-10400F", 6, 12, 16, "NVIDIA GeForce GTX 1660 SUPER", GpuVendor.Nvidia, 6, 1920, 1080, 60),
+            Profile("RX 5700 XT (8GB) + Ryzen 5 3600 @ 1440p (unsupported)", "AMD Ryzen 5 3600 6-Core Processor", 6, 12, 16, "AMD Radeon RX 5700 XT", GpuVendor.Amd, 8, 2560, 1440, 144),
+            Profile("RX 580 (8GB) @ 1080p (unsupported)", "AMD Ryzen 5 2600", 6, 12, 16, "Radeon RX 580 Series", GpuVendor.Amd, 8, 1920, 1080, 60),
+            Profile("Laptop Iris Xe only @ 1080p (unsupported)", "11th Gen Intel(R) Core(TM) i7-1165G7", 4, 8, 16, "Intel(R) Iris(R) Xe Graphics", GpuVendor.Intel, 0, 1920, 1080, 60),
+            Profile("RTX 2070 Super (8GB) + Ryzen 7 3700X @ 1440p", "AMD Ryzen 7 3700X 8-Core Processor", 8, 16, 32, "NVIDIA GeForce RTX 2070 SUPER", GpuVendor.Nvidia, 8, 2560, 1440, 144),
+            Profile("RTX 2080 Ti (11GB) + i7-9700K @ 1440p", "Intel(R) Core(TM) i7-9700K", 8, 8, 32, "NVIDIA GeForce RTX 2080 Ti", GpuVendor.Nvidia, 11, 2560, 1440, 144),
+            Profile("RTX 3050 (8GB) + i5-12400F @ 1080p", "12th Gen Intel(R) Core(TM) i5-12400F", 6, 12, 16, "NVIDIA GeForce RTX 3050", GpuVendor.Nvidia, 8, 1920, 1080, 144),
+            Profile("Arc B580 (12GB) + i5-13400F @ 1440p", "13th Gen Intel(R) Core(TM) i5-13400F", 10, 16, 32, "Intel(R) Arc(TM) B580 Graphics", GpuVendor.Intel, 12, 2560, 1440, 144),
+            Profile("RX 7800 XT (16GB) + Ryzen 7 7800X3D @ 1440p 165Hz", "AMD Ryzen 7 7800X3D 8-Core Processor", 8, 16, 32, "AMD Radeon RX 7800 XT", GpuVendor.Amd, 16, 2560, 1440, 165),
         };
+
+        static (string, HardwareProfile, bool) Profile(string label, string cpu, int cores, int threads, int ramGiB, string gpu, GpuVendor vendor, double vramGiB, int w, int h, int hz) =>
+            (label, new HardwareProfile
+            {
+                CpuName = cpu, PhysicalCores = cores, LogicalCores = threads, RamGiB = ramGiB,
+                GpuName = gpu, Vendor = vendor, VramGiB = vramGiB,
+                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(vendor, gpu),
+                Tier = HardwareAdvisor.ClassifyGpuTier(vendor, gpu, vramGiB),
+                DisplayWidth = w, DisplayHeight = h, DisplayRefreshHz = hz, DisplayScalePercent = 100
+            }, false);
 
         foreach (var (label, prof, dlss) in cases)
         {

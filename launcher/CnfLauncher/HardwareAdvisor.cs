@@ -197,6 +197,8 @@ internal static class HardwareAdvisor
     public static AutoConfigPreset Recommend(HardwareProfile hw, bool hasDlssDll)
     {
         var notes = new List<string>();
+        var unsupportedGpu = UnsupportedGpuReason(hw.Vendor, hw.GpuName);
+        if (unsupportedGpu != null) notes.Add(unsupportedGpu);
 
         // 1. Console Profile: Series X requires >= ~14 GB VRAM and >= ~22 GB RAM
         var useSeriesX = hw.VramGiB >= 13.5 && hw.RamGiB >= 22.0;
@@ -361,13 +363,43 @@ internal static class HardwareAdvisor
     internal static bool IsAmdRdna4(GpuVendor vendor, string gpuName)
     {
         if (vendor != GpuVendor.Amd) return false;
-        return Regex.IsMatch(gpuName, @"\bRX\s*90\d\d\b", RegexOptions.IgnoreCase)
-            || Regex.IsMatch(gpuName, @"\bRadeon\s+AI\s+PRO\s+R9\d\d\d\b", RegexOptions.IgnoreCase);
+        var n = PlainGpuName(gpuName);
+        return Regex.IsMatch(n, @"\bRX\s*90\d\d\b", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(n, @"\bRadeon\s+AI\s+PRO\s+R9\d\d\d\b", RegexOptions.IgnoreCase);
+    }
+
+    /// <summary>
+    /// Why this GPU cannot run larp, or null if it can. larp needs DirectX 12 Ultimate (hardware ray tracing,
+    /// mesh shaders, Shader Model 6.6; docs/troubleshooting-and-crashes.md): NVIDIA RTX 20 or newer, AMD RX 6000
+    /// or newer, Intel Arc. GTX cards, RX 5000 and older Radeons, and Intel UHD / Iris Xe graphics have none of it.
+    /// </summary>
+    /// <summary>The GPU name without "(R)" / "(TM)" marks, which Windows puts in ("Intel(R) Arc(TM) B580 Graphics").</summary>
+    private static string PlainGpuName(string? gpuName) =>
+        Regex.Replace(gpuName ?? "", @"\((R|TM)\)", " ", RegexOptions.IgnoreCase).Replace("  ", " ").Trim();
+
+    internal static string? UnsupportedGpuReason(GpuVendor vendor, string gpuName)
+    {
+        var n = PlainGpuName(gpuName);
+        bool unsupported = vendor switch
+        {
+            GpuVendor.Nvidia => Regex.IsMatch(n, @"\b(GTX|GT)\s*\d{3,4}\b", RegexOptions.IgnoreCase),
+            GpuVendor.Amd => Regex.IsMatch(n, @"\bRX\s*(4\d\d|5\d\d|5\d\d\d)\b", RegexOptions.IgnoreCase)
+                || Regex.IsMatch(n, @"\b(Vega|Radeon\s+VII|R[579]\s+\d{3})\b", RegexOptions.IgnoreCase),
+            GpuVendor.Intel => Regex.IsMatch(n, @"\b(UHD|HD\s+Graphics|Iris)\b", RegexOptions.IgnoreCase)
+                && !Regex.IsMatch(n, @"\bArc\b", RegexOptions.IgnoreCase),
+            _ => false
+        };
+        return unsupported
+            ? $"{n} is NOT supported: CNF-KittyGasm needs a DirectX 12 Ultimate GPU (hardware ray tracing, mesh shaders, " +
+              "Shader Model 6.6) — NVIDIA RTX 20 series or newer, AMD Radeon RX 6000 or newer, or Intel Arc. " +
+              "The game will most likely not start on this card; the safest settings below are only a fallback."
+            : null;
     }
 
     internal static GpuTier ClassifyGpuTier(GpuVendor vendor, string gpuName, double vramGiB)
     {
-        var n = gpuName ?? "";
+        var n = PlainGpuName(gpuName);
+        if (UnsupportedGpuReason(vendor, n) != null) return GpuTier.Low;
         if (vramGiB > 0 && vramGiB < 7.2) return GpuTier.Low;
 
         if (vendor == GpuVendor.Amd)
@@ -391,6 +423,8 @@ internal static class HardwareAdvisor
                 return vramGiB >= 11.5 ? GpuTier.Mid : GpuTier.Entry;
             if (Regex.IsMatch(n, @"\bRTX\s*(5060|4060|3060|2080|2070|2060)\b", RegexOptions.IgnoreCase))
                 return GpuTier.Entry;
+            if (Regex.IsMatch(n, @"\bRTX\s*(3050|2050)\b", RegexOptions.IgnoreCase))
+                return GpuTier.Low;
         }
         else if (vendor == GpuVendor.Intel)
         {
