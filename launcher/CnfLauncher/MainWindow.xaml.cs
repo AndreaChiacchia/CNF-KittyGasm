@@ -13,7 +13,7 @@ namespace CnfLauncher;
 
 public partial class MainWindow : Window
 {
-    private static readonly string CnfRoot = ResolveCnfRoot();
+    internal static readonly string CnfRoot = ResolveCnfRoot();
 
     private static string ResolveCnfRoot()
     {
@@ -133,6 +133,7 @@ public partial class MainWindow : Window
         report.AppendLine("MenuStyleBox:   " + CheckHit(RootCanvas, MenuStyleBox));
         report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
         report.AppendLine("AntiLagBox:     " + CheckHit(RootCanvas, AntiLagBox));
+        report.AppendLine("GameStatusPill: " + CheckHit(RootCanvas, GameStatusPill));
         var playBottom = PlayButton.TransformToAncestor(RootCanvas).Transform(new Point(0, PlayButton.ActualHeight)).Y;
         report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=852, belly inner bottom~816)");
         File.WriteAllText(Path.ChangeExtension(pngPath, ".txt"), report.ToString());
@@ -174,13 +175,8 @@ public partial class MainWindow : Window
                 BuildInfoText.Text = buildLabel;
             }
 
-            // Game folder check
-            var opt = ParseIni(OptionsIni);
-            var gameDir = opt.TryGetValue("game_dir", out var gd) ? gd : "";
-            var gameExe = string.IsNullOrEmpty(gameDir) ? "" : Path.Combine(gameDir, "game_scarlett_master.exe");
-            var ok = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
-            GameStatusText.Text = ok ? "✓ Game Ready" : "✕ Game Not Found";
-            PlayButton.IsEnabled = ok && !_running;
+            // Game folder / executable check (set in the setup popup)
+            RefreshGameStatus();
 
             // Read launch.ps1 env vars
             var launchText = File.Exists(LaunchPs1) ? File.ReadAllText(LaunchPs1) : "";
@@ -252,6 +248,44 @@ public partial class MainWindow : Window
         {
             _loading = false;
         }
+    }
+
+    private bool RefreshGameStatus()
+    {
+        var paths = GameSetup.Load();
+        var ok = GameSetup.IsReady(paths);
+        GameStatusText.Text = ok ? "✓ Game Ready" : "✕ Game Not Found";
+        GameStatusText.Foreground = ok
+            ? (Brush)FindResource("AccentGreen")
+            : new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+        GameStatusPill.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(ok ? "#132A1F" : "#2A1320"));
+        GameStatusPill.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(ok ? "#1F5137" : "#7F1D3A"));
+        GameStatusPill.ToolTip = (ok
+            ? $"Game folder: {paths.GameDir}\nExecutable: {paths.GameExe}"
+            : "The game folder or executable is missing.")
+            + "\n\nClick to change the game folder / executable.";
+        PlayButton.IsEnabled = ok && !_running && !_updating;
+        return ok;
+    }
+
+    private void GameStatusPill_Click(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true; // keep the kitty torso from starting a window drag
+        OpenGameSetup();
+    }
+
+    private bool OpenGameSetup()
+    {
+        if (_running || _updating) return false;
+        var dlg = new GameSetupWindow(GameSetup.Load(), fromLauncher: true) { Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var saved = dlg.ShowDialog() == true;
+        var ok = RefreshGameStatus();
+        if (saved)
+        {
+            StatusText.Foreground = (Brush)FindResource(ok ? "AccentGreen" : "TextMuted");
+            StatusText.Text = ok ? "✓ Game folder & executable saved." : "Game paths saved, but the game was not found.";
+        }
+        return ok;
     }
 
     private void UpscalerBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -383,6 +417,11 @@ public partial class MainWindow : Window
     private async void PlayButton_Click(object sender, RoutedEventArgs e)
     {
         if (_running) return;
+
+        // The game may have moved since the launcher opened: ask again instead of failing inside launch.ps1.
+        if (!RefreshGameStatus() && !OpenGameSetup()) return;
+        var game = GameSetup.Load();
+
         try
         {
             SaveToDisk();
@@ -407,7 +446,8 @@ public partial class MainWindow : Window
         var keepIntro = SkipIntroCheck.IsChecked != true;
         var psArgs = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{LaunchPs1}\""
             + (isSeriesS ? " -SeriesS" : "")
-            + (keepIntro ? " -Intro" : "");
+            + (keepIntro ? " -Intro" : "")
+            + (GameSetup.EnsureLaunchScriptSupportsGameExe() ? $" -GameExe \"{game.GameExe}\"" : "");
 
         int? crashCode = null;
         try

@@ -1,7 +1,7 @@
 <Application x:Class="CnfLauncher.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             StartupUri="MainWindow.xaml">
+             ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
         <SolidColorBrush x:Key="BgDeep" Color="#0E131D"/>
         <SolidColorBrush x:Key="BgCard" Color="#161E2E"/>

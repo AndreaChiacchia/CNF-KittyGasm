@@ -214,8 +214,12 @@
                                                 </ControlTemplate>
                                             </Button.Template>
                                         </Button>
-                                        <Border Background="#132A1F" BorderBrush="#1F5137" BorderThickness="1"
-                                                CornerRadius="12" Padding="10,4">
+                                        <Border x:Name="GameStatusPill"
+                                                Background="#132A1F" BorderBrush="#1F5137" BorderThickness="1"
+                                                CornerRadius="12" Padding="10,4"
+                                                Cursor="Hand"
+                                                ToolTip="Click to change the game folder / executable"
+                                                MouseLeftButtonDown="GameStatusPill_Click">
                                             <TextBlock x:Name="GameStatusText" Text="✓ Game Ready" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentGreen}"/>
                                         </Border>
                                     </StackPanel>
