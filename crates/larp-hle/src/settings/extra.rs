@@ -96,8 +96,11 @@ pub(super) const STARTS: &[Start] = &[
         key: "graphics_preset",
         store: Store::Menu,
         values: &[
-            ("performance", "menu.choice.performance"),
-            ("restore", "look.preset.performance.restore"),
+            ("smooth", "Smooth (1% Lows)"),
+            ("balanced", "Balanced (Quality)"),
+            ("visuals", "Max Visuals"),
+            ("max_fps", "Max FPS"),
+            ("restore", "Restore Previous"),
         ],
         first: None,
     },
@@ -184,9 +187,6 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
-    if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
-    }
     let o = &STARTS[i];
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -216,6 +216,10 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key == "graphics_preset" {
+        apply_graphics_preset(s, value);
+        return;
+    }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
         Store::Controls => {
@@ -265,10 +269,76 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
+const PRESET_SMOOTH: &[(&str, &str)] = &[
+    ("upscaler_mode", "quality"),
+    ("reflection_quality", "default"),
+    ("water_lighting_quality", "default"),
+    ("water_simulation_quality", "default"),
+    ("water_surface_wave_sim_quality", "default"),
+    ("water_tessellation_quality", "default"),
+    ("water_reflection_res_x", "default"),
+    ("water_reflection_res_y", "default"),
+    ("volumetrics_quality", "medium"),
+    ("local_shadow_quality", "medium"),
+    ("small_cull_threshold", "1"),
 ];
+
+const PRESET_BALANCED: &[(&str, &str)] = &[
+    ("upscaler_mode", "quality"),
+    ("reflection_quality", "default"),
+    ("water_lighting_quality", "default"),
+    ("water_simulation_quality", "default"),
+    ("water_surface_wave_sim_quality", "default"),
+    ("water_tessellation_quality", "default"),
+    ("water_reflection_res_x", "default"),
+    ("water_reflection_res_y", "default"),
+    ("volumetrics_quality", "default"),
+    ("local_shadow_quality", "default"),
+    ("small_cull_threshold", "default"),
+];
+
+const PRESET_VISUALS: &[(&str, &str)] = &[
+    ("upscaler_mode", "ultra quality"),
+    ("reflection_quality", "high"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("water_tessellation_quality", "high"),
+    ("water_reflection_res_x", "1024"),
+    ("water_reflection_res_y", "512"),
+    ("volumetrics_quality", "default"),
+    ("local_shadow_quality", "default"),
+    ("small_cull_threshold", "default"),
+];
+
+const PRESET_MAX_FPS: &[(&str, &str)] = &[
+    ("upscaler_mode", "performance"),
+    ("texture_detail", "1 level down"),
+    ("reflection_quality", "low"),
+    ("water_lighting_quality", "low"),
+    ("water_simulation_quality", "low"),
+    ("water_surface_wave_sim_quality", "low"),
+    ("water_tessellation_quality", "low"),
+    ("volumetrics_quality", "low"),
+    ("local_shadow_quality", "low"),
+    ("small_cull_threshold", "2"),
+];
+
+const PRESET_ALL_KEYS: &[&str] = &[
+    "upscaler_mode",
+    "texture_detail",
+    "reflection_quality",
+    "water_lighting_quality",
+    "water_simulation_quality",
+    "water_surface_wave_sim_quality",
+    "water_tessellation_quality",
+    "water_reflection_res_x",
+    "water_reflection_res_y",
+    "volumetrics_quality",
+    "local_shadow_quality",
+    "small_cull_threshold",
+];
+
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
 
 fn performance_backup_key(key: &str) -> String {
@@ -279,11 +349,22 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
     menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
+/// Apply one of the live gamer graphics presets (`smooth`, `balanced`,
+/// `visuals`, `max_fps`, or `restore`), saving previous values on first use.
+pub(super) fn apply_graphics_preset(s: &mut State, preset: &str) {
+    if preset == "restore" {
+        restore_performance_preset(s);
+        return;
+    }
+    let (label, pairs): (&str, &[(&str, &str)]) = match preset {
+        "smooth" => ("Smooth (1% Lows)", PRESET_SMOOTH),
+        "balanced" => ("Balanced (Quality)", PRESET_BALANCED),
+        "visuals" => ("Max Visuals", PRESET_VISUALS),
+        "max_fps" => ("Max FPS", PRESET_MAX_FPS),
+        _ => return,
+    };
+
+    let targets: Vec<(usize, &str, super::Pick)> = pairs
         .iter()
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
@@ -300,14 +381,16 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         return;
     }
 
-    if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
+    if !performance_backup_available(s) {
+        for &key in PRESET_ALL_KEYS {
+            if let Some(index) = s.opts.iter().position(|o| o.def.key == key) {
+                let opt = &s.opts[index];
+                let previous = opt.wanted.map_or_else(
+                    || "default".to_owned(),
+                    |i| opt.def.choices[i].text.to_owned(),
+                );
+                menu::set_value(s, &performance_backup_key(key), Some(&previous));
+            }
         }
         menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
     }
@@ -315,7 +398,8 @@ pub(super) fn apply_performance_preset(s: &mut State) {
     for (index, _, value) in targets {
         menu::change(s, index, value);
     }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
+    menu::set_value(s, "graphics_preset", Some(preset));
+    s.menu.note = Some(format!("Applied preset: {label}"));
 }
 
 /// Restore the exact values captured before the first preset application.
@@ -325,9 +409,9 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         return;
     }
 
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
+    let previous: Vec<(usize, super::Pick)> = PRESET_ALL_KEYS
         .iter()
-        .filter_map(|&(key, _)| {
+        .filter_map(|&key| {
             let value = menu::value(s, &performance_backup_key(key))?;
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             Some((index, super::parse(s.opts[index].def, &value)?))
@@ -337,19 +421,12 @@ pub(super) fn restore_performance_preset(s: &mut State) {
     for (index, value) in previous {
         menu::change(s, index, value);
     }
-    for &(key, _) in PERFORMANCE_SETTINGS {
+    for &key in PRESET_ALL_KEYS {
         menu::set_value(s, &performance_backup_key(key), None);
     }
     menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::set_value(s, "graphics_preset", None);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
-}
-
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
-    }
 }
 
 // ---------------------------------------------------------------- restart
@@ -480,18 +557,19 @@ mod tests {
     }
 
     #[test]
-    fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
-            let setting = larp_game::settings::SETTINGS
-                .iter()
-                .find(|setting| setting.key == key)
-                .unwrap();
-            assert_eq!(
-                setting.page,
-                larp_game::settings::Page::Picture,
-                "{key} must remain a tested picture setting"
-            );
-            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+    fn graphics_presets_only_use_known_settings_and_valid_values() {
+        for pairs in [PRESET_SMOOTH, PRESET_BALANCED, PRESET_VISUALS, PRESET_MAX_FPS] {
+            for &(key, value) in pairs {
+                let setting = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|setting| setting.key == key)
+                    .unwrap_or_else(|| panic!("unknown preset key {key}"));
+                assert!(
+                    PRESET_ALL_KEYS.contains(&key),
+                    "{key} must be listed in PRESET_ALL_KEYS for backup/restore"
+                );
+                assert!(super::super::parse(setting, value).is_some(), "{key} must accept {value}");
+            }
         }
     }
 

@@ -171,9 +171,10 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// Unified modern F10 overlay is always active (the classic panel remains only
+/// as an automatic fallback if GDI cannot paint).
+pub(super) fn classic(_s: &State) -> bool {
+    false
 }
 
 /// The console chosen for the next start (true: Series S).

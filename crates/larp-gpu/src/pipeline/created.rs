@@ -521,14 +521,29 @@ pub(crate) fn quads() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
-pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
+/// The keys of the graphics pipelines draws of earlier runs asked for, capped
+/// to at most `limit` unique keys in first-seen file order.
+pub(crate) fn drawn_capped(limit: usize) -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file_capped(dir, DRAWN_FILE, limit))
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
+    read_key_file_capped(dir, file, usize::MAX)
+}
+
+fn read_key_file_capped(dir: &Path, file: &str, limit: usize) -> HashSet<String> {
+    if limit == 0 {
+        return HashSet::new();
+    }
     let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    let mut out = HashSet::new();
+    for line in listed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if out.len() >= limit {
+            break;
+        }
+        out.insert(line.to_owned());
+    }
+    out
 }
 
 /// One creation read back from the file.

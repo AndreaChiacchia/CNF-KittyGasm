@@ -336,10 +336,12 @@
                                         </StackPanel>
 
                                         <StackPanel Grid.Row="4" Grid.Column="2" Margin="0,0,0,9">
-                                            <TextBlock Text="IN-GAME F10 MENU STYLE" Style="{StaticResource FieldLabel}"/>
+                                            <TextBlock Text="F10 OVERLAY OPACITY" Style="{StaticResource FieldLabel}"/>
                                             <ComboBox x:Name="MenuStyleBox" Style="{StaticResource DarkComboBox}">
-                                                <ComboBoxItem Tag="classic" Content="Classic (Restart &amp; Quit)"/>
-                                                <ComboBoxItem Tag="new" Content="Tabbed New Look"/>
+                                                <ComboBoxItem Tag="20" Content="Dark Glass (80% — Default)"/>
+                                                <ComboBoxItem Tag="10" Content="Deep Dark (90% Solid)"/>
+                                                <ComboBoxItem Tag="30" Content="Translucent (70%)"/>
+                                                <ComboBoxItem Tag="0" Content="Opaque Dark (100%)"/>
                                             </ComboBox>
                                         </StackPanel>
 

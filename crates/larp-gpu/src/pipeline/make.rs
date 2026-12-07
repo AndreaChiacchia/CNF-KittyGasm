@@ -363,20 +363,47 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Parses `LARP_KEEP_DRAWN_PIPELINES`:
+/// - `0` / `off` / `false` / `no` -> `0` (disabled)
+/// - integer >= 2 (e.g. `1500`) -> keep at most the first N drawn pipelines
+/// - unset / empty / `1` / `on` / anything else -> `usize::MAX` (all)
+fn parse_keep_drawn_pipelines_limit(value: Option<&str>) -> usize {
+    let Some(v) = value else {
+        return usize::MAX;
+    };
+    let trimmed = v.trim();
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    if let Ok(n) = trimmed.parse::<usize>()
+        && n >= 2
+    {
+        return n;
+    }
+    usize::MAX
+}
+
+#[cfg(test)]
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    parse_keep_drawn_pipelines_limit(value) > 0
+}
+
+fn keep_drawn_pipelines_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        // The same reading as the preload run's own check (`preload_asked`),
+        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        if preload {
+            0
+        } else {
+            parse_keep_drawn_pipelines_limit(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        }
     })
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
-    })
+    keep_drawn_pipelines_limit() > 0
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
@@ -408,11 +435,20 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
+            let limit = keep_drawn_pipelines_limit();
+            let drawn = super::created::drawn_capped(limit);
+            if limit < usize::MAX {
+                tracing::info!(
+                    count = drawn.len(),
+                    limit,
+                    "pipelines: first {limit} drawn graphics pipelines from earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                );
+            } else {
+                tracing::info!(
+                    count = drawn.len(),
+                    "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                );
+            }
             drawn
         })
         .contains(key)
@@ -2799,6 +2835,13 @@ mod tests {
         assert!(!parse_keep_drawn_pipelines(Some("off")));
         assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
         assert!(!parse_keep_drawn_pipelines(Some(" no ")));
+        assert_eq!(parse_keep_drawn_pipelines_limit(None), usize::MAX);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some("1")), usize::MAX);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some("0")), 0);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some("off")), 0);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some("1500")), 1500);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some(" 1000 ")), 1000);
+        assert_eq!(parse_keep_drawn_pipelines_limit(Some("2")), 2);
 
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));

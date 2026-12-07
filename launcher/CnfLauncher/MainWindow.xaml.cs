@@ -232,7 +232,7 @@ public partial class MainWindow : Window
             // Console & menu.ini
             var menu = ParseIni(MenuIni);
             SelectTag(ConsoleBox, Get(menu, "console", "series-x"), "series-x");
-            SelectTag(MenuStyleBox, Get(menu, "style", "classic"), "classic");
+            SelectTag(MenuStyleBox, Get(menu, "see", "20"), "20");
 
             var resWarn = _hardware != null
                 ? HardwareAdvisor.CheckResolutionWarning(_hardware, SelectedTag(ResolutionBox))
@@ -368,10 +368,11 @@ public partial class MainWindow : Window
         File.WriteAllText(tmp, ini, utf8);
         File.Move(tmp, SettingsIni, overwrite: true);
 
-        // 3. Update menu.ini (style + console; remove display_mode so launch.ps1 wins)
+        // 3. Update menu_style.ini (F10 opacity + console; remove legacy style/display_mode)
         var menu = ParseIni(MenuIni);
-        menu["style"] = SelectedTag(MenuStyleBox);
+        menu["see"] = SelectedTag(MenuStyleBox);
         menu["console"] = SelectedTag(ConsoleBox);
+        menu.Remove("style");
         menu.Remove("display_mode");
         var sb = new StringBuilder();
         foreach (var kv in menu.OrderBy(k => k.Key, StringComparer.Ordinal))
