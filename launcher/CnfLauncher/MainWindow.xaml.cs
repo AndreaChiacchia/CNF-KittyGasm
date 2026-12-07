@@ -76,6 +76,17 @@ public partial class MainWindow : Window
                     });
                     break;
                 }
+                if (args[i] == "--test-save")
+                {
+                    // Writes launch.ps1 / settings the way Play does (without starting anything); reports to <file>.
+                    verifyUi = true;
+                    string result;
+                    try { SaveToDisk(); result = "saved; cold=" + IsPipelineCacheCold(out var n) + " cached=" + n; }
+                    catch (Exception ex) { result = "failed: " + ex.Message; }
+                    File.WriteAllText(args[i + 1], result + Environment.NewLine);
+                    Close();
+                    break;
+                }
                 if (args[i] == "--test-ps-error")
                 {
                     // Parses a captured PowerShell stderr file the way Play does; writes the message to <file>.parsed.txt
@@ -143,6 +154,7 @@ public partial class MainWindow : Window
         report.AppendLine("StreamingBox:   " + CheckHit(RootCanvas, StreamingBox));
         report.AppendLine("AntiLagBox:     " + CheckHit(RootCanvas, AntiLagBox));
         report.AppendLine("GameStatusPill: " + CheckHit(RootCanvas, GameStatusPill));
+        report.AppendLine("CacheCold:      " + IsPipelineCacheCold(out var cachedNow) + " (" + cachedNow + " pipelines cached) -> LARP_WORKER_PLACEMENT=" + (IsPipelineCacheCold(out _) ? "off" : "on"));
         report.AppendLine("GameStatus:     " + GameStatusText.Text + " | missing: " + string.Join(", ", GameSetup.MissingInstallFiles()) + " | root: " + CnfRoot);
         var playBottom = PlayButton.TransformToAncestor(RootCanvas).Transform(new Point(0, PlayButton.ActualHeight)).Y;
         report.AppendLine($"PlayButton bottom Y={playBottom:0.0} (torso bottom=852, belly inner bottom~816)");
@@ -320,6 +332,34 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Cached pipelines below which the cache counts as cold (the whole game has about 83,600).</summary>
+    private const int WarmPipelineCount = 20_000;
+
+    /// <summary>
+    /// True while the pipeline cache is still being built: fewer than <see cref="WarmPipelineCount"/> blobs in the
+    /// newest cache\pipelines\blobs-* folder. A driver or translator change starts a new folder, so it is cold again.
+    /// </summary>
+    internal static bool IsPipelineCacheCold(out int cached)
+    {
+        cached = 0;
+        try
+        {
+            var dir = new DirectoryInfo(Path.Combine(CnfRoot, "cache", "pipelines"));
+            if (!dir.Exists) return true;
+            var newest = dir.GetDirectories("blobs-*").OrderByDescending(d => d.CreationTimeUtc).FirstOrDefault();
+            if (newest == null) return true;
+            foreach (var _ in Directory.EnumerateFiles(newest.FullName, "*", SearchOption.AllDirectories))
+            {
+                if (++cached >= WarmPipelineCount) return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false; // unknown: keep larp's own default (E-core placement)
+        }
+    }
+
     /// <summary>The message of a PowerShell error as written to stderr, without its "At line" / "+ ..." detail.</summary>
     private static string? FirstPowerShellError(string? stderr)
     {
@@ -382,6 +422,9 @@ public partial class MainWindow : Window
             text = SetPsEnv(text, "LARP_DSTORAGE_WORKERS", dsWorkers);
             text = SetPsEnv(text, "LARP_DSTORAGE_PRIORITY", dsPrio);
             text = SetPsEnv(text, "LARP_ANTILAG2", SelectedTag(AntiLagBox) == "1" ? "1" : "0");
+            // While the pipeline cache is cold, let the compile workers use every core; once it is warm,
+            // keep them on the E-cores of hybrid Intel CPUs so the P-cores stay free for the game.
+            text = SetPsEnv(text, "LARP_WORKER_PLACEMENT", IsPipelineCacheCold(out _) ? "off" : "on");
             File.WriteAllText(LaunchPs1, text, utf8);
         }
 
@@ -515,7 +558,9 @@ public partial class MainWindow : Window
         AutoConfigButton.IsEnabled = false;
         PlayButton.Content = "Running GTA VI…";
         StatusText.Foreground = (Brush)FindResource("TextMuted");
-        StatusText.Text = "Game is running. Press F10 in-game for settings, Restart game, or Quit game.";
+        StatusText.Text = IsPipelineCacheCold(out var cachedPipelines)
+            ? $"Game is running. Building the shader cache with all CPU cores ({cachedPipelines:N0} of ~{WarmPipelineCount:N0} pipelines) — the first runs stutter more."
+            : "Game is running. Press F10 in-game for settings, Restart game, or Quit game.";
 
         var isSeriesS = SelectedTag(ConsoleBox) == "series-s";
         var keepIntro = SkipIntroCheck.IsChecked != true;
