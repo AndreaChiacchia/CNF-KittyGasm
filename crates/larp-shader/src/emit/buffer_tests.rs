@@ -1072,6 +1072,22 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    /// The two joins above (groups of one console wave, where another host takes the skip
+    /// wave-wide) on an AMD host: not widened (AMD's shader compiler crashes on the widened
+    /// form, larp-amd #348; iceboerg00/larp-amd `9c7e9428`). Each lane keeps its own descriptor
+    /// (non-uniform), and the program is still translated.
+    #[test]
+    fn a_join_on_an_amd_host_falls_back_to_non_uniform() {
+        let was = lower::TEST_HOST_AMD.replace(Some(true));
+        let wave32 = translated(&per_lane_skip(), 32, false, false);
+        let wave64 = translated(&per_lane_skip64(), 64, true, false);
+        lower::TEST_HOST_AMD.set(was);
+        for (handles, widened) in [wave32, wave64] {
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(all_non_uniform(&handles), "{handles:?}");
+        }
+    }
+
     /// The same joins in groups of several console waves (four of 32 lanes, on either host;
     /// two of 64 on a wave64 host): each wave would take the skip on its own, so it is not
     /// taken wave-wide. Each lane keeps its own descriptor (non-uniform), nothing is asked of
