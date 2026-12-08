@@ -331,6 +331,17 @@ mod tests {
         assert!(!super::reverb_enabled_value(Some("off")));
         assert!(!super::reverb_enabled_value(Some(" false ")));
     }
+
+    /// `LARP_DSP_REVERB=0`: the dry path copies the input and ramps the
+    /// gain across the block (KittyGasm, vanya890 #505).
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
     use super::*;
 
     #[test]

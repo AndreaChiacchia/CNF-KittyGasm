@@ -2673,6 +2673,54 @@ mod tests {
         assert_eq!(released.right, effect_off());
     }
 
+    /// KittyGasm (wagney #592): a failed write may have started an effect,
+    /// so the release that follows turns off every trigger it may have left
+    /// on.
+    #[test]
+    fn failed_writes_preserve_explicit_release_on_both_triggers() {
+        use super::{Triggers, effect_off, possible_triggers, resolve_trigger_transition, zone_effect};
+        let effect = zone_effect(0x21, 3, 0);
+        let left = Triggers { left: effect, right: [0; 11] };
+        let right = Triggers { left: [0; 11], right: effect };
+        // A failed write may have started an effect even from a clean state.
+        let uncertain = possible_triggers(Triggers::default(), left);
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, [0; 11]);
+        // A later failure may leave the old or the new trigger active.
+        let uncertain = possible_triggers(uncertain, right);
+        let uncertain = possible_triggers(uncertain, Triggers::default());
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, effect_off());
+        assert_eq!(resolve_trigger_transition(uncertain, right).left, effect_off());
+        assert_eq!(resolve_trigger_transition(uncertain, right).right, effect);
+    }
+
+    /// KittyGasm's audio-haptics mode: on a wired DualSense the motors stay
+    /// still (the haptics play as audio) while the triggers keep their
+    /// effects; Bluetooth, DualShock 4 and the mode off keep the motors.
+    #[test]
+    fn usb_audio_haptics_preserve_triggers_and_disable_only_legacy_rumble() {
+        use super::{Sony, Triggers, crc32, effect_off, rumble_report_for_mode, zone_effect};
+        let triggers = Triggers { left: zone_effect(0x21, 3, 0), right: effect_off() };
+        let usb = rumble_report_for_mode(Sony::DualSense, false, 48, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(usb[1], 0x04 | 0x08);
+        assert_eq!(&usb[3..5], &[0, 0]);
+        assert_eq!(&usb[11..22], &triggers.right);
+        assert_eq!(&usb[22..33], &triggers.left);
+        let bt = rumble_report_for_mode(Sony::DualSense, true, 78, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(bt[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(&bt[5..7], &[255, 255]);
+        assert_eq!(&bt[74..78], &crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+        let ds4 = rumble_report_for_mode(Sony::DualShock4, false, 32, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(ds4[1], 0x01);
+        assert_eq!(&ds4[4..6], &[255, 255]);
+        let fallback = rumble_report_for_mode(Sony::DualSense, false, 48, 0xffff, 0xffff, triggers, None, false);
+        assert_eq!(fallback[1], 0x03 | 0x04 | 0x08);
+        assert_eq!(&fallback[3..5], &[255, 255]);
+    }
+
     #[test]
     fn lightbar_color_parser_supports_off_and_named_presets() {
         assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));

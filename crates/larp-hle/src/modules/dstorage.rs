@@ -1282,12 +1282,6 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
-///
-/// Takes `scheduler.lanes` only, never the commands lock: the commands the
-/// queue still held are drained after the lock is let go (the lock order on
-/// [`Unsubmitted`]).
 /// A command dropped unrun: a mip read lets its transient buffer and open
 /// mip-change count go (`larp_gpu::mips::landed`, as failed). Called with no
 /// scheduler lock held. (Upstream #2231.)
@@ -1297,6 +1291,12 @@ fn drop_unrun(command: Command) {
     }
 }
 
+/// Ends a queue: what was not started is dropped, and this waits for the
+/// reads already running (they write title memory).
+///
+/// Takes `scheduler.lanes` only, never the commands lock: the commands the
+/// queue still held are drained after the lock is let go (the lock order on
+/// [`Unsubmitted`]).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -2878,5 +2878,99 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    /// A mip range's transient buffer, as the title's streaming asks for one
+    /// (upstream #2231's test helper).
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
+            kind: larp_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = larp_gpu::mips::read_into(handle, 0, len);
+        larp_gpu::mips::issued(handle);
+        assert!(larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, len as usize), Destination::Buffer(_)));
+        (handle, ptr)
+    }
+
+    fn mip_read(ptr: *mut u8) -> Request {
+        Request {
+            options: MEMORY_SOURCE, destination: ptr.cast(), _page_offset: 0, destination_size: 64,
+            source: std::ptr::null(), offset: 0, source_size: 64, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+        }
+    }
+
+    /// Upstream #2231 on KittyGasm's scheduler: a mip read the title
+    /// enqueued but never submitted lands as failed when its queue closes,
+    /// and its transient buffer goes.
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        close(q);
+        assert!(!larp_gpu::mips::reads_pending(handle), "an unsubmitted mip read must land failed");
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "the transient mip buffer must go with the dropped read"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    /// Upstream #2231: a submitted read no worker has started is handed back
+    /// by [`Lanes::closed`] (KittyGasm's lanes), for [`close_lane`] to land it
+    /// failed outside the scheduler's lock.
+    #[test]
+    fn closing_a_lane_hands_back_submitted_unstarted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        let scheduler = scheduler().unwrap();
+        let dropped = {
+            // Under the lock no worker can start the read between the
+            // submit and the close.
+            let mut lanes = scheduler.lock();
+            // SAFETY: the test holds its newly created queue until `release`.
+            let id = unsafe { (*q).state.id };
+            let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
+            let commands = take_commands(&shared);
+            lanes.submit(id, commands, false);
+            assert_eq!(lanes.lanes[&id].reads.len(), 1);
+            let (_, dropped) = lanes.closed(id).expect("the test's lane");
+            assert!(lanes.lanes[&id].reads.is_empty());
+            dropped
+        };
+        assert_eq!(dropped.len(), 1, "the unstarted mip read's destination is handed back");
+        for into in dropped {
+            larp_gpu::mips::landed(into, false);
+        }
+        assert!(!larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title));
+        close(q);
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    /// Upstream #2231: a read enqueued on a queue already closed is dropped
+    /// at once, and a mip read among them lands failed.
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q = queue_for_test();
+        close(q);
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        assert!(!larp_gpu::mips::reads_pending(handle), "a read on a closed queue must land failed");
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title));
+        larp_gpu::mips::release(handle);
+        release(q);
     }
 }

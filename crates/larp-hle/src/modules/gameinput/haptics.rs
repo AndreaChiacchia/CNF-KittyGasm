@@ -187,6 +187,24 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's mixer thread must never wait on the haptics player, which
+/// holds the ring while it feeds the controller: a busy ring skips this
+/// block and counts it in `contended_blocks` (KittyGasm, after ForthtuN's
+/// 411e69d2).
+fn push_from_mixer(state: &Mutex<Option<Ring>>, contended_blocks: &AtomicUsize, left: &[f32], right: &[f32]) {
+    let mut guard = match state.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            contended_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    if let Some(ring) = guard.as_mut() {
+        ring.push(left, right);
+    }
+}
+
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
 /// `channels` channels, on channels 3 and 4; every other channel is zero.
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
@@ -276,20 +294,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        // The title's mixer thread must never wait on the haptics player, which
-        // holds the ring while it feeds the controller: a busy ring skips this
-        // block (KittyGasm, after ForthtuN's 411e69d2).
-        let mut guard = match RING_STATE.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                CONTENDED_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        if let Some(ring) = guard.as_mut() {
-            ring.push(left, right);
-        }
+        push_from_mixer(&RING_STATE, &CONTENDED_BLOCKS, left, right);
     }
 }
 
@@ -841,6 +846,25 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mixer never waits for the player: a held ring skips the block
+    /// (counted), and the next block goes in once the ring is free.
+    #[test]
+    fn mixer_skips_held_ring_and_resumes_after_release() {
+        let state = Mutex::new(Some(Ring::new(4)));
+        let contended = AtomicUsize::new(0);
+        let held = state.lock().unwrap();
+        push_from_mixer(&state, &contended, &[1.0], &[-1.0]);
+        assert_eq!(contended.load(Ordering::Relaxed), 1);
+        assert_eq!(held.as_ref().unwrap().len, 0);
+        drop(held);
+
+        push_from_mixer(&state, &contended, &[2.0], &[-2.0]);
+        assert_eq!(contended.load(Ordering::Relaxed), 1);
+        let mut out = [[0.0; 2]];
+        assert_eq!(state.lock().unwrap().as_mut().unwrap().pop_into(&mut out), 1);
+        assert_eq!(out, [[2.0, -2.0]]);
+    }
 
     #[test]
     fn ring_keeps_order_and_drops_oldest() {

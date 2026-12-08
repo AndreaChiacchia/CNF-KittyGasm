@@ -321,20 +321,29 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("LARP_VIEW_HEAP")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        // A 1M-slot replacement shader (`shader-replace`) has `PORTABLE_VIEWS` (1,000,000)
+        // slot indices built in (null slot 999,999, title end 606,782, heap view 606,783), so
+        // on `UNCAPPED_VIEWS` (2,097,152) only its `heap-2097152` build is usable
+        // (`shader_replace::pick_heap_variant`). KittyGasm v1.0.9: the wide heap is taken
+        // when every active replacement has that build and the heap fits, else the portable
+        // one, so no replacement is ever left out. `LARP_VIEW_HEAP=uncapped` takes the wide
+        // heap regardless (upstream, iceboerg00/larp-amd 45cc4f60: a replacement without a
+        // wide build then runs the translation); `portable` keeps 1,000,000.
+        let asked = std::env::var("LARP_VIEW_HEAP").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
+        let wide = match asked.as_str() {
+            "uncapped" => true,
+            "portable" => false,
+            _ => missing_wide_variants == 0,
+        };
+        let views = if wide && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );

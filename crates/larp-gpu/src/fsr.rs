@@ -118,7 +118,19 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
 
 fn without_auto_exposure() -> bool {
     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
-        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
+        let set = std::env::var("LARP_FSR_AUTO_EXPOSURE").ok();
+        let off = parse_without_auto_exposure(set.as_deref());
+        // KittyGasm's log lines (the launcher's `launch.ps1` sets 0): the play
+        // log says whether the switch took.
+        let on = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "" | "1" | "on" | "true" | "yes");
+        match set.as_deref().map(str::trim) {
+            _ if off => tracing::info!("FSR: upscaler auto-exposure disabled (LARP_FSR_AUTO_EXPOSURE=0)"),
+            Some(other) if !on(other) => {
+                tracing::warn!(value = other, "LARP_FSR_AUTO_EXPOSURE ignored: only 0 turns auto-exposure off");
+            }
+            _ => {}
+        }
+        off
     })
 }
 
@@ -131,8 +143,18 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
 }
 
 fn pre_exposure_override() -> Option<f32> {
-    *PRE_EXPOSURE
-        .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
+    *PRE_EXPOSURE.get_or_init(|| {
+        let set = std::env::var("LARP_FSR_PRE_EXPOSURE").ok();
+        let pre = parse_pre_exposure(set.as_deref());
+        match (pre, set.as_deref().map(str::trim)) {
+            (Some(p), _) => tracing::info!(pre = p, "FSR: pre-exposure override set (LARP_FSR_PRE_EXPOSURE)"),
+            (None, Some(v)) if !v.is_empty() => {
+                tracing::warn!(value = v, "LARP_FSR_PRE_EXPOSURE ignored: expected finite number > 0");
+            }
+            _ => {}
+        }
+        pre
+    })
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
