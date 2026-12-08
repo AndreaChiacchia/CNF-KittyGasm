@@ -229,6 +229,8 @@ pub(crate) fn made_on(luid: LUID, fell_back: bool) {
 
 /// The card the device is made on: the one it was made on, else the picked
 /// one (`chosen`), else DXGI's first. Its name and LUID.
+// (Its caller was KittyGasm's Streamline check; `slfg.rs` is upstream's now, rule 7.)
+#[allow(dead_code)]
 pub(crate) fn device_card() -> Option<(String, LUID)> {
     let made = MADE_ON.get().and_then(|&luid| {
         // SAFETY: plain factory and adapter queries.

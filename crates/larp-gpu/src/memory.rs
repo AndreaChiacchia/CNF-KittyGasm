@@ -51,6 +51,8 @@ use crate::shadow::Shadow;
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
+type CopyNumber = u16;
+const _: () = assert!(COPIES <= CopyNumber::MAX as u32);
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -63,19 +65,18 @@ const SECTION: u64 = crate::pieces::LARGE;
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
-    /// What the CPU wrote to the directory, two dwords a page: read here,
-    /// not through the mapping (shaders never write the directory, and a
-    /// directory in the card's memory is slow to read from the CPU).
-    entries: Vec<u32>,
+    /// CPU mirror of directory copy numbers only. Zero means no copy;
+    /// page offsets live only in the GPU-facing directory.
+    copy_numbers: Vec<CopyNumber>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), u32>,
-    /// Numbers given back, free.
-    free: Vec<u32>,
+    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    /// Zero-based copy indices given back, free.
+    free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
@@ -271,7 +272,7 @@ impl Memory {
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
             directory,
-            entries: vec![0; dwords as usize],
+            copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -294,9 +295,9 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return Err("past the directory");
         }
-        let n = self.entry(page).0;
+        let n = self.copy_number(page);
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(n as usize - 1) {
+            if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 c_used(c, self.now);
             }
             return Ok(());
@@ -334,7 +335,7 @@ impl Memory {
         });
         let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
         let n = match self.by_shadow.get(&key) {
-            Some(&n) => n as usize,
+            Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -349,7 +350,10 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
-                self.by_shadow.insert(key, n as u32);
+                self.by_shadow.insert(
+                    key,
+                    CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
+                );
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -362,12 +366,12 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     let p = at / PAGE;
-                    if self.entry(p).0 == 0 {
+                    if self.copy_number(p) == 0 {
                         new_pages.push((p, (at - first) as u32));
                     }
                     at += PAGE;
                 }
-                self.fill_batch(&new_pages, n as u32 + 1);
+                self.fill_batch(&new_pages, CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"));
                 let pages: Vec<u32> = new_pages.into_iter().map(|(p, _)| p as u32).collect();
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
@@ -380,8 +384,12 @@ impl Memory {
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
-        if self.entry(page).0 == 0 {
-            self.fill(page, n as u32 + 1, offset as u32);
+        if self.copy_number(page) == 0 {
+            self.fill(
+                page,
+                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                offset as u32,
+            );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -392,34 +400,32 @@ impl Memory {
         Ok(())
     }
 
-    /// Directory entry `page` as the CPU wrote it: the copy's number (0:
-    /// none), the page's byte offset in it.
-    fn entry(&self, page: u64) -> (u32, u32) {
-        let at = page as usize * 2;
-        (self.entries[at], self.entries[at + 1])
+    /// Copy number for a directory page (0: no copy).
+    fn copy_number(&self, page: u64) -> CopyNumber {
+        self.copy_numbers[page as usize]
     }
 
     /// Fills directory entry `page`: the offset first, then the number, so
     /// that a shader that sees the number sees the offset too (the fence
     /// keeps the order for a directory in the card's memory, whose mapping
     /// combines writes).
-    fn fill(&mut self, page: u64, n: u32, offset: u32) {
-        let at = page as usize * 2;
-        self.entries[at + 1] = offset;
-        self.entries[at] = n;
+    fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
+        let page = page as usize;
+        let at = page * 2;
+        self.copy_numbers[page] = n;
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = self.directory.1.add(at);
             entry.add(1).write_volatile(offset);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(n);
+            entry.write_volatile(u32::from(n));
         }
     }
 
     /// Fills a batch of directory entries with copy number `n`: writes all
     /// offsets first, issues a single `SeqCst` fence, then publishes all copy
     /// numbers (1 fence per section instead of up to 4,096 per-page fences).
-    fn fill_batch(&mut self, pages: &[(u64, u32)], n: u32) {
+    fn fill_batch(&mut self, pages: &[(u64, u32)], n: CopyNumber) {
         if pages.is_empty() {
             return;
         }
@@ -427,43 +433,40 @@ impl Memory {
         // directory's mapping.
         unsafe {
             for &(page, offset) in pages {
-                let at = page as usize * 2;
-                self.entries[at + 1] = offset;
-                self.directory.1.add(at + 1).write_volatile(offset);
+                self.directory.1.add(page as usize * 2 + 1).write_volatile(offset);
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             for &(page, _) in pages {
-                let at = page as usize * 2;
-                self.entries[at] = n;
-                self.directory.1.add(at).write_volatile(n);
+                self.copy_numbers[page as usize] = n;
+                self.directory.1.add(page as usize * 2).write_volatile(u32::from(n));
             }
         }
     }
 
-    /// Empties a batch of directory entries belonging to copy number `n`:
-    /// clears all numbers first, issues a single `SeqCst` fence, then clears
-    /// all offsets.
-    fn empty_batch(&mut self, pages: &[u32], expected: u32) {
-        let mut cleared_any = false;
+    /// Empties the directory entries of `pages` that still show copy number
+    /// `expected`: clears all their numbers first (so that a shader that sees
+    /// no number reads no offset), issues a single `SeqCst` fence, then
+    /// clears their offsets.
+    fn empty_batch(&mut self, pages: &[u32], expected: CopyNumber) {
+        let mut cleared = Vec::new();
+        for &page in pages {
+            let page = page as usize;
+            if self.copy_numbers[page] == expected {
+                self.copy_numbers[page] = 0;
+                cleared.push(page);
+            }
+        }
+        if cleared.is_empty() {
+            return;
+        }
         // SAFETY: pages were populated by `fill`/`fill_batch` inside the mapping.
         unsafe {
-            for &page in pages {
-                let at = page as usize * 2;
-                if self.entries[at] == expected {
-                    self.entries[at] = 0;
-                    self.directory.1.add(at).write_volatile(0);
-                    cleared_any = true;
-                }
+            for &page in &cleared {
+                self.directory.1.add(page * 2).write_volatile(0);
             }
-            if cleared_any {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                for &page in pages {
-                    let at = page as usize * 2;
-                    if self.entries[at] == 0 && self.entries[at + 1] != 0 {
-                        self.entries[at + 1] = 0;
-                        self.directory.1.add(at + 1).write_volatile(0);
-                    }
-                }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            for &page in &cleared {
+                self.directory.1.add(page * 2 + 1).write_volatile(0);
             }
         }
     }
@@ -473,7 +476,7 @@ impl Memory {
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
     fn number(&mut self) -> Option<usize> {
         if let Some(n) = self.free.pop() {
-            return Some(n as usize);
+            return Some(usize::from(n));
         }
         if self.copies.len() < COPIES as usize {
             self.copies.push(None);
@@ -488,7 +491,7 @@ impl Memory {
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
         self.give_back(n);
-        self.free.pop().map(|n| n as usize)
+        self.free.pop().map(usize::from)
     }
 
     /// Takes number `n` (an index) from its copy: the directory pages that
@@ -503,9 +506,10 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
-        self.empty_batch(&c.pages, n as u32 + 1);
+        self.empty_batch(&c.pages, CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"));
         self.by_shadow.remove(&c.key());
-        self.free.push(n as u32);
+        self.free
+            .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
         self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(c)
@@ -590,13 +594,14 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Removes a dropped [`HostHeap`] pointer from `Memory::heaps` so stale entries
-/// are not retained or matched if a future heap reuses the same address.
-pub(crate) fn heap_dropped(heap: &HostHeap) {
-    let key = std::ptr::from_ref(heap) as usize;
-    if let Some(m) = memory().as_mut() {
-        m.heaps.remove(&key);
-    }
+/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
+/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
+/// lock is fine even when `MEMORY` was never made.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's

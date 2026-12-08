@@ -45,6 +45,10 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Writes every setting to one shareable file (upstream #1563).
+    Export,
+    /// Reads such a file back, picked in a file dialog (upstream #1563).
+    Import,
     /// Starts the game again (two presses).
     Restart,
     /// Closes the game (two presses).
@@ -73,7 +77,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("Quick Presets", &["+graphics_preset"]),
             ("Upscaling & Sharpness", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "taa"]),
             ("Frames & Latency", &["frame_rate", "frame_generation", "frame_generator", "+fg_backend", "+mfg_unlocker", "antilag2", "reflex", "sync_interval"]),
-            ("Overlay & Memory", &["+perf_overlay", "+advisor", "texture_detail", "+stream_budget", "+card_budget", "*heap"]),
+            ("Overlay & Memory", &["+advisor", "texture_detail", "+stream_budget", "+card_budget", "*heap"]),
+            (
+                "Performance Panel",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail"],
+            ),
         ],
     ),
     (
@@ -87,9 +95,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Controls",
         &[
-            ("Input & Prompts", &["+controls", "+prompts", "+ds_triggers"]),
+            ("Input & Prompts", &["+controls", "+prompts"]),
+            ("DualSense", &["+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
             ("Mouse & Camera", &["+sensitivity", "+invert_y", "+wheel_invert", "+vehicle_auto_center", "*keyboard_driving"]),
-            ("Overlay & Session", &["*see", "*text", "*restart", "*quit"]),
+            ("Overlay & Session", &["*see", "*text", "*export", "*import", "*restart", "*quit"]),
         ],
     ),
 ];
@@ -149,6 +158,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
+                            }
+                            if k == "*export" {
+                                return Some(Item::Export);
+                            }
+                            if k == "*import" {
+                                return Some(Item::Import);
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
@@ -262,7 +277,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Quit => {}
+        Item::Export | Item::Import | Item::Restart | Item::Quit => {}
     }
 }
 
@@ -330,6 +345,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Export) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Import) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::start_import(s));
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -504,6 +529,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The name of the text size kept (`share`'s export).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first (`share`'s import).
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -534,6 +569,22 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::Export => Line::Row {
+                    label: t("look.share.export.label").to_owned(),
+                    value: t("look.share.export.value").to_owned(),
+                    values: vec![t("look.share.export.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Import => Line::Row {
+                    label: t("look.share.import.label").to_owned(),
+                    value: t("look.share.import.value").to_owned(),
+                    values: vec![t("look.share.import.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -655,6 +706,20 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, badge, options, notes) = match list.get(at) {
+        Some(Item::Export) => (
+            t("look.share.export.label").to_owned(),
+            larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+            Badge::None,
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Import) => (
+            t("look.share.import.label").to_owned(),
+            t("look.share.import.about").to_owned(),
+            Badge::None,
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -706,7 +771,11 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let is_live = matches!(o.key, "controls" | "display_mode" | "graphics_preset");
+            let is_live = matches!(
+                o.key,
+                "controls" | "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            ) || o.key.starts_with("panel_")
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live());
             let is_fixed = super::extra::fixed(i);
             let badge = if is_fixed {
                 Badge::Locked

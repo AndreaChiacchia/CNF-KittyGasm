@@ -282,3 +282,38 @@ pub(crate) struct Made {
     own: bool,
     len: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adapted from upstream's test of its own trim: a spare arena goes only
+    /// once nothing waits in it and its last submission finished, and the
+    /// arenas left keep their indices (queued pieces name them).
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
+        const IDLE_MS: u64 = 5_000;
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        for _ in 1..ARENA / ARENA_PIECE_MOST {
+            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
+            staging.taken(piece.arena, 7);
+        }
+        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        assert_eq!(first.arena, Some(0));
+        assert_eq!(active.arena, Some(1));
+        let later = crate::host::coarse_ms() + 2 * IDLE_MS;
+        // A piece still waits in the first arena: kept.
+        assert!(staging.trim_idle(7, later, IDLE_MS).0.is_empty());
+        staging.taken(first.arena, 8);
+        // Its last submission has not finished: kept.
+        assert!(staging.trim_idle(7, later, IDLE_MS).0.is_empty());
+        let trimmed = staging.trim_idle(8, later, IDLE_MS);
+        assert_eq!(trimmed.0.len(), 1);
+        assert!(staging.arenas[0].is_none(), "the slot is emptied, not removed");
+        staging.taken(active.arena, 9);
+        assert_eq!(staging.arenas[1].as_ref().unwrap().sent_in, 9);
+    }
+}

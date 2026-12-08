@@ -437,37 +437,43 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        if output.is_null() || (input_length > 0 && input.is_null()) {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        match &mut self.decoder {
-            Some(decoder) => {
-                let Some(kept) = decode_into_scratch(
-                    decoder,
-                    bytes,
-                    pcm,
-                    command.first_frame,
-                    command.frame_count as usize,
-                ) else {
-                    result.error = BAD_PACKET;
-                    return;
-                };
-                converter.input.extend_from_slice(kept);
-            }
-            None => {
-                let chunks = bytes.as_chunks::<4>().0;
-                let count = chunks.len() / channels;
-                converter.input.reserve(count * channels);
-                if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    for i in 0..count {
-                        converter.input.push(f32::from_le_bytes(chunks[i]));
-                        converter.input.push(f32::from_le_bytes(chunks[count + i]));
+        if input_length > 0 {
+            // SAFETY: non-null `input` in the title's connection memory with `input_length > 0`.
+            let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+            match &mut self.decoder {
+                Some(decoder) => {
+                    let Some(kept) = decode_into_scratch(
+                        decoder,
+                        bytes,
+                        pcm,
+                        command.first_frame,
+                        command.frame_count as usize,
+                    ) else {
+                        result.error = BAD_PACKET;
+                        return;
+                    };
+                    converter.input.extend_from_slice(kept);
+                }
+                None => {
+                    let chunks = bytes.as_chunks::<4>().0;
+                    let count = chunks.len() / channels;
+                    converter.input.reserve(count * channels);
+                    if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                        for i in 0..count {
+                            converter.input.push(f32::from_le_bytes(chunks[i]));
+                            converter.input.push(f32::from_le_bytes(chunks[count + i]));
+                        }
+                    } else {
+                        converter.input.extend(
+                            chunks[..count * channels]
+                                .iter()
+                                .map(|b| f32::from_le_bytes(*b)),
+                        );
                     }
-                } else {
-                    converter.input.extend(chunks[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
                 }
             }
         }
@@ -928,6 +934,87 @@ mod tests {
     }
 
     #[test]
+    fn decode_convert_opus_drains_and_flushes_empty_input_without_plc() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        let (handle, base) = connect(DECODE_CONVERT_OPUS, 256, 0);
+        let start = activate(1, 1, 1.0);
+        let error = run(handle, (&raw const start).cast()).error;
+        assert_eq!(error, S_OK);
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let mut command = Process {
+            id: id(PROCESS, 1),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: u32::MAX,
+            input_length: n as u32,
+            input: base,
+            output_length: 256 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        // First call decodes 960 frames: emits 256, keeps 703 (1 frame held for interpolation).
+        let first = run(handle, (&raw const command).cast());
+        let (error, frames, state, kept_after_first) = (
+            first.error,
+            first.frames,
+            first.state,
+            (first.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_ne!(state & MORE_OUTPUT_AVAILABLE, 0);
+        assert!(kept_after_first >= 512, "expected multiple buffered chunks, got {kept_after_first}");
+
+        // Drain with null input and `input_length == 0` must succeed without `E_INVALIDARG` or PLC.
+        command.input = std::ptr::null();
+        command.input_length = 0;
+        let drain_null = run(handle, (&raw const command).cast());
+        let (error, frames, kept_after_second) = (
+            drain_null.error,
+            drain_null.frames,
+            (drain_null.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_after_second, kept_after_first - 256);
+
+        // Drain with non-null input and `input_length == 0` must NOT invoke Opus PLC.
+        command.input = base;
+        let drain_empty = run(handle, (&raw const command).cast());
+        let (error, frames, kept_after_third) = (
+            drain_empty.error,
+            drain_empty.frames,
+            (drain_empty.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames), (S_OK, 256));
+        assert_eq!(kept_after_third, kept_after_second - 256);
+
+        // FLUSH with null empty input drains the exact tail and leaves 0 buffered frames.
+        command.id.options = FLUSH;
+        command.input = std::ptr::null();
+        let flushed = run(handle, (&raw const command).cast());
+        let (error, frames, left) = (
+            flushed.error,
+            flushed.frames,
+            (flushed.state_data & 0xffff) as u32,
+        );
+        assert_eq!((error, frames, left), (S_OK, kept_after_third, 0));
+
+        // Non-zero length with null input is still rejected.
+        command.id.options = 0;
+        command.input_length = 4;
+        let bad = run(handle, (&raw const command).cast());
+        assert_eq!({ bad.error }, E_INVALIDARG);
+
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
     fn decodes_opus_as_the_title_drives_it() {
         assert_eq!(size_of::<ApuResult>(), 0x50);
         // 256 mono/stereo streams, two commands each, as the title connects.
@@ -1171,6 +1258,66 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn converter_compacts_input_lazily_and_reuses_capacity() {
+        let mut conv = Converter::new(2, 1.0);
+        for f in 0..8 {
+            conv.input.push(f as f32);
+            conv.input.push(-(f as f32));
+        }
+        let cap_before = conv.input.capacity();
+        // Advance halfway: input_head < len / 2 until consumed >= len / 2.
+        let used = conv.run(1.0, 0.0);
+        assert_eq!(used, 7);
+        assert_eq!(conv.input_head, 0, ">= half consumed should trigger compaction");
+        assert_eq!(conv.input_frames(), 1);
+        assert_eq!(&conv.input, &[7.0, -7.0]);
+        assert_eq!(conv.input.capacity(), cap_before);
+
+        // Append lots so remaining keeps input_head < half, then check output consistency.
+        for f in 8..20 {
+            conv.input.push(f as f32);
+            conv.input.push(-(f as f32));
+        }
+        conv.input_head = 0;
+        // Consume only 2 of 13 frames by temporarily checking compact_input threshold directly.
+        conv.input_head = 4; // 4 < 26 / 2
+        conv.compact_input();
+        assert_eq!(conv.input_head, 4, "prefix under half stays unshifted");
+        assert_eq!(conv.input_frames(), 11);
+
+        conv.reset();
+        assert_eq!(conv.input_head, 0);
+        assert_eq!(conv.input_frames(), 0);
+        assert!(conv.output.is_empty());
+    }
+
+    #[test]
+    fn decode_into_scratch_reuses_buffer_without_shrinking() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut scratch = Vec::new();
+        let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
+            .expect("first decode")
+            .len();
+        assert_eq!(first_len, 960);
+        let cap = scratch.capacity();
+        let ptr = scratch.as_ptr();
+        assert!(cap >= MAX_FRAMES);
+
+        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 10, 100)
+            .expect("second decode");
+        assert_eq!(second.len(), 100);
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
     }
 }
 

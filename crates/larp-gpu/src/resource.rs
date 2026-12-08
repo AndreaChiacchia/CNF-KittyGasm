@@ -499,6 +499,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -559,6 +560,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -2762,6 +2764,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
             }
             if castable_made {
                 srgb_add(Srgb::Made, 1);
@@ -3506,7 +3511,12 @@ pub(crate) fn release_placed(start: u64, end: u64) {
             .range((start, [0; 14])..=(end.saturating_sub(1), [u32::MAX; 14]))
             .map(|(&k, _)| k)
             .collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        let removed: Vec<usize> = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
+        if !removed.is_empty() {
+            // Per-thread `texture_at` caches drop what they hold before their next lookup.
+            PLACED_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        removed
     };
     if !removed.is_empty() {
         crate::descriptor::stage::changed(start, end);
@@ -3627,8 +3637,87 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+fn parse_texture_at_cache(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
+/// off / `0`; `1`/`on`/`true`/`yes` enables).
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        if on {
+            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+        }
+        on
+    })
+}
+
+/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
+const TEXTURE_AT_TLS_MAX: usize = 16_384;
+
+/// Bumped by [`release_placed`] each time it takes entries out of
+/// [`PLACED_TEXTURES`]: a [`TextureAtCache`] that saw another value holds
+/// entries that may be gone and drops them all.
+static PLACED_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
+/// to `PLACED_TEXTURES` entries. Entries leave the table when their memory is
+/// released ([`release_placed`]); the cache is emptied whenever that happened
+/// since it was last used ([`PLACED_GENERATION`]).
+struct TextureAtCache {
+    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
+    max: usize,
+    generation: u64,
+}
+
+impl TextureAtCache {
+    fn new(max: usize) -> Self {
+        Self {
+            entries: crate::host::FastMap::default(),
+            max,
+            generation: PLACED_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        let generation = PLACED_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        if generation != self.generation {
+            self.entries.clear();
+            self.generation = generation;
+        }
+        if let Some(&r) = self.entries.get(&(address, key)) {
+            return Some(r);
+        }
+        let r = lookup(address, &key)?;
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert((address, key), r);
+        Some(r)
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
+/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
+/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
+/// `BTreeMap` on repeated draws. A release of placed memory ([`release_placed`])
+/// empties every thread's cache before its next lookup, and the resources it
+/// takes out are dropped only after in-flight work ends (`retire_placed`).
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let key = placed_desc_key(desc);
     #[cfg(feature = "diagnostics")]
@@ -3651,7 +3740,18 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    texture_at_table(address, &key)
+    if !texture_at_cache_on() {
+        return texture_at_table(address, &key);
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<TextureAtCache> =
+            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
+    }
+    SEEN.with(|s| {
+        s.borrow_mut()
+            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
+            .map(|r| r as This)
+    })
 }
 
 fn same_uav_texture(written: &ResourceDesc, view_res: &ResourceDesc) -> bool {
@@ -4160,5 +4260,122 @@ mod castable_tests {
         assert!(made_for_views(tex));
         assert_ne!(resource(tex).desc.flags & 0x4, 0);
         assert_eq!(object_at(addr), None);
+    }
+}
+
+#[cfg(test)]
+mod texture_at_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_at_cache_defaults_off_and_honors_enable_values() {
+        assert!(!parse_texture_at_cache(None));
+        assert!(!parse_texture_at_cache(Some("")));
+        assert!(!parse_texture_at_cache(Some("0")));
+        assert!(!parse_texture_at_cache(Some("off")));
+        assert!(!parse_texture_at_cache(Some("FALSE")));
+        assert!(!parse_texture_at_cache(Some(" no ")));
+        assert!(!parse_texture_at_cache(Some("invalid")));
+
+        assert!(parse_texture_at_cache(Some("1")));
+        assert!(parse_texture_at_cache(Some("on")));
+        assert!(parse_texture_at_cache(Some("TRUE")));
+        assert!(parse_texture_at_cache(Some(" yes ")));
+    }
+
+    #[test]
+    fn texture_at_tls_cache_hits_canonical_key_skips_none_and_bounds_size() {
+        let mut cache = TextureAtCache::new(2);
+        let mut raw_a = [0u32; 14];
+        raw_a[0] = 3;
+        raw_a[1] = 0xDEAD_BEEF; // filler word stripped by placed_desc_key
+        raw_a[13] = 0xCAFE_BABE; // filler word stripped by placed_desc_key
+        let mut raw_a_other_filler = raw_a;
+        raw_a_other_filler[1] = 0x1111_2222;
+        raw_a_other_filler[13] = 0x3333_4444;
+        let key_a = placed_desc_key(&raw_a);
+        assert_eq!(key_a, placed_desc_key(&raw_a_other_filler));
+
+        let mut key_b = key_a;
+        key_b[2] = 1024;
+        let mut key_c = key_a;
+        key_c[2] = 2048;
+
+        let mut misses = 0u32;
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_a, |_, _| {
+                misses += 1;
+                Some(0xA001)
+            }),
+            Some(0xA001)
+        );
+        assert_eq!(misses, 1);
+
+        // Same canonical key hits without calling lookup.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, placed_desc_key(&raw_a_other_filler), |_, _| {
+                misses += 1;
+                Some(0xBAD0)
+            }),
+            Some(0xA001)
+        );
+        assert_eq!(misses, 1);
+
+        // None is never cached.
+        assert_eq!(
+            cache.get_or_insert_with(0x2000, key_a, |_, _| {
+                misses += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cache.get_or_insert_with(0x2000, key_a, |_, _| {
+                misses += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(misses, 3);
+
+        // Second distinct entry fills up to max=2; third triggers bounded clear.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_b, |_, _| {
+                misses += 1;
+                Some(0xB002)
+            }),
+            Some(0xB002)
+        );
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_c, |_, _| {
+                misses += 1;
+                Some(0xC003)
+            }),
+            Some(0xC003)
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(misses, 5);
+    }
+
+    #[test]
+    fn texture_at_tls_cache_drops_what_it_holds_after_a_release() {
+        let mut cache = TextureAtCache::new(8);
+        let key = [0u32; 14];
+        let mut lookups = 0;
+        let mut get = |cache: &mut TextureAtCache, found: usize| {
+            cache.get_or_insert_with(0x1000, key, |_, _| {
+                lookups += 1;
+                Some(found)
+            })
+        };
+        assert_eq!(get(&mut cache, 1), Some(1));
+        assert_eq!(get(&mut cache, 1), Some(1), "held");
+        // What `release_placed` does when it takes entries out of the table.
+        PLACED_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(get(&mut cache, 2), Some(2), "looked up again after the release");
+        drop(get);
+        assert!(lookups >= 2);
+        assert_eq!(cache.entries.len(), 1);
     }
 }

@@ -23,7 +23,8 @@
 //!
 //! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -178,11 +179,13 @@ pub(crate) fn srv(
         // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
         // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
         // module notes); on such a device it removed the device or left a view that faulted.
-        // It is made a null view instead, said once.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         let end = element_view_end(view.FirstElement, view.NumElements, element);
-        if element > 0 && end > LIMIT {
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
