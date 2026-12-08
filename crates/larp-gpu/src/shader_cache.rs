@@ -88,6 +88,11 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And the programs whose heap indices are marked non-uniform: their default list
+        // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
+        for program in larp_shader::emit::heap_nonuniform_programs() {
+            hash.update(&program.to_le_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

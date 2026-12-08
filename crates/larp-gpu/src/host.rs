@@ -2634,6 +2634,8 @@ fn create() -> windows::core::Result<Host> {
         // The card's generation by its PCI device id (`crate::amdgen`, iceboerg00/larp-amd
         // 9e3068f7), for the rest of larp: not by its name, nor by what its driver offers.
         let generation = ids.and_then(|(vendor, device)| crate::amdgen::set_host(vendor, device));
+        // RX 6000: the translation fixes for RDNA 2 (`LARP_HEAP_NONUNIFORM`'s default list).
+        larp_shader::emit::set_host_rdna2(generation == Some(crate::amdgen::AmdGen::Rdna2));
         if is_amd {
             // `D3D12_OPTIONS22.CreateByteOffsetViewsSupported` (see `crate::byteviews`): every
             // driver of 2026-11 offers it on RX 7000 and RX 9000 cards (larp-amd #80).
@@ -2656,6 +2658,10 @@ fn create() -> windows::core::Result<Host> {
                 byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
             if crate::amdgen::driver_too_old(generation, byte_offset_views) {
