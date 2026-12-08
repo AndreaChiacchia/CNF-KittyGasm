@@ -2628,17 +2628,44 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // The card's generation by its PCI device id (`crate::amdgen`, iceboerg00/larp-amd
+        // 9e3068f7), for the rest of larp: not by its name, nor by what its driver offers.
+        let generation = ids.and_then(|(vendor, device)| crate::amdgen::set_host(vendor, device));
         if is_amd {
+            // `D3D12_OPTIONS22.CreateByteOffsetViewsSupported` (see `crate::byteviews`): every
+            // driver of 2026-11 offers it on RX 7000 and RX 9000 cards (larp-amd #80).
+            let byte_offset_views = {
+                let mut options = [0i32; 4];
+                device
+                    .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                    .is_ok()
+                    && options[1] != 0
+            };
+            let driver = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .map(crate::amdgen::driver_version)
+                .unwrap_or_else(|| "unknown".to_owned());
             tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                generation = generation.map_or("not in the table", crate::amdgen::AmdGen::name),
+                driver = %driver,
+                byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
+            if crate::amdgen::driver_too_old(generation, byte_offset_views) {
+                tracing::warn!(
+                    driver = %driver,
+                    generation = generation.map_or("", crate::amdgen::AmdGen::name),
+                    "host device: the AMD driver is older than those larp is tested with on this card (it offers no \
+                     byte offset views; Adrenalin 26.11 does): update it (AMD Software: Adrenalin Edition)"
+                );
+            }
         }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(

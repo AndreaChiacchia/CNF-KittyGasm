@@ -2331,11 +2331,17 @@ const AMD_SAFE_WORKERS: usize = 8;
 static CRASH_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Whether the host GPU is RDNA 4 (Radeon RX 9000 series, Radeon AI PRO
-/// R9000), where the driver's compiler crashed under parallel load (#208).
+/// R9000), where the driver's compiler crashed under parallel load (#208):
+/// by its PCI device id (`crate::amdgen`, iceboerg00/larp-amd 9e3068f7); a
+/// card the table does not know, by its adapter name as before.
 fn amd_rdna4_host() -> bool {
     static RDNA4: OnceLock<bool> = OnceLock::new();
     *RDNA4.get_or_init(|| {
-        amd_host() && crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|n| is_rdna4_name(&n))
+        amd_host()
+            && match crate::amdgen::host() {
+                Some(generation) => generation == crate::amdgen::AmdGen::Rdna4,
+                None => crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|n| is_rdna4_name(&n)),
+            }
     })
 }
 
