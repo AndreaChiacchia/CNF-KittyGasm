@@ -640,6 +640,43 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
     }
 }
 
+/// Every container the saved list keeps ([`SHADERS_FILE`] beside the blobs), one at a
+/// time: what `crate::shader_cache::prune_stale` keeps the translations of. The file is
+/// read as a stream (it holds some 200 MB), so no more than one container is held at once.
+/// The count of containers visited; `None` with no folder, no file, a file of another kind,
+/// or one that does not read.
+pub(crate) fn each_saved_container(mut visit: impl FnMut(&[u8])) -> Option<usize> {
+    let dir = super::blobs::dir()?;
+    each_container_in(&dir.join(SHADERS_FILE), &mut visit).ok().flatten()
+}
+
+/// [`each_saved_container`] for the file at `path`: the containers of its complete records
+/// (a last one a kill cut short is not visited).
+fn each_container_in(path: &Path, visit: &mut impl FnMut(&[u8])) -> io::Result<Option<usize>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    let mut tag = [0; SHADERS_TAG.len()];
+    if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
+        return Ok(None);
+    }
+    let mut length = [0; 4];
+    let mut container = Vec::new();
+    let mut visited = 0;
+    while read_complete(&mut reader, &mut length)? {
+        container.resize(u32::from_le_bytes(length) as usize, 0);
+        if !read_complete(&mut reader, &mut container)? {
+            break;
+        }
+        visit(&container);
+        visited += 1;
+    }
+    Ok(Some(visited))
+}
+
 /// Hash the saved containers in place in the read buffer. Only complete
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
@@ -1622,6 +1659,29 @@ mod seed_tests {
             file.extend_from_slice(part);
         }
         file
+    }
+
+    #[test]
+    fn the_saved_containers_are_streamed_whole_without_a_torn_last_one() {
+        let dir = temp_dir("each-container");
+        let path = dir.join(SHADERS_FILE);
+        let collect = |path: &Path| {
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            let count = each_container_in(path, &mut |c: &[u8]| seen.push(c.to_vec())).unwrap();
+            (count, seen)
+        };
+        assert_eq!(collect(&path), (None, vec![]), "no file");
+
+        let big = vec![7u8; 3 * CATALOG_BUFFER_CAPACITY + 5];
+        std::fs::write(&path, file_of(SHADERS_TAG, &[b"one", &big, b""], Some((100, &[9, 9, 9])))).unwrap();
+        assert_eq!(collect(&path), (Some(3), vec![b"one".to_vec(), big, Vec::new()]));
+
+        std::fs::write(&path, file_of(SHADERS_TAG, &[], Some((2, &[])))).unwrap();
+        assert_eq!(collect(&path), (Some(0), vec![]), "a length with nothing behind it");
+
+        std::fs::write(&path, b"NOTATAG1\x01\x00\x00\x00\x07").unwrap();
+        assert_eq!(collect(&path), (None, vec![]), "another kind of file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What `make::listed` reads and hands to [`seed`], into `disk`, through

@@ -24,6 +24,45 @@ impl CacheKey {
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    /// The key's 32 bytes, as [`Cache::prune`]'s `live` is asked about them.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+}
+
+/// What [`Cache::prune`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pruned {
+    /// Entries (and leftover temporary files) removed, and their bytes.
+    pub removed: u64,
+    pub removed_bytes: u64,
+    /// Entries left: live, or written too lately to be judged.
+    pub kept: u64,
+    pub kept_bytes: u64,
+    /// Files that were to go and could not be removed (in use, no rights).
+    pub failed: u64,
+    /// Entries `live` named, however old (all among `kept`).
+    pub live: u64,
+}
+
+/// The key a cache file's place names: `<2 hex digits>/<62 hex digits>`, lowercase as
+/// [`Cache::path_for`] writes it; anything else is not an entry.
+fn key_of_place(dir: &str, name: &str) -> Option<[u8; 32]> {
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    if dir.len() != 2 || name.len() != 62 {
+        return None;
+    }
+    let digits: Vec<u8> = dir.bytes().chain(name.bytes()).map(hex).collect::<Option<_>>()?;
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = pair[0] << 4 | pair[1];
+    }
+    Some(key)
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -101,6 +140,67 @@ impl Cache {
         }
         published?;
         Ok(path.clone())
+    }
+
+    /// Removes the entries no run will ask for again: an entry whose key `live` does not
+    /// name and that was last written before `written_before`, and a temporary file a
+    /// crashed write left (`.tmp-*`) older than that. Only those: a file whose place is
+    /// not an entry's (`<2 hex digits>/<62 hex digits>`, [`Cache::path_for`]) and every
+    /// folder are left as they are, and so is every entry written since `written_before`
+    /// (another build of the same cache in use these days keeps its entries). An entry
+    /// removed while a lookup reads it only costs that lookup a conversion: a reader that
+    /// finds no file, or one that does not read back, converts again.
+    ///
+    /// `stop` is asked between folders; when it says so, the walk ends there.
+    pub fn prune(
+        &self,
+        live: impl Fn(&[u8; 32]) -> bool,
+        written_before: std::time::SystemTime,
+        stop: impl Fn() -> bool,
+    ) -> Pruned {
+        let mut done = Pruned::default();
+        let Ok(dirs) = std::fs::read_dir(&self.root) else {
+            return done;
+        };
+        for dir in dirs.flatten() {
+            if stop() {
+                break;
+            }
+            let dir_name = dir.file_name();
+            let Some(dir_name) = dir_name.to_str() else { continue };
+            if dir_name.len() != 2 || !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Ok(meta) = file.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let old = meta.modified().is_ok_and(|at| at < written_before);
+                let goes = if name.starts_with(".tmp-") {
+                    old
+                } else if let Some(key) = key_of_place(dir_name, name) {
+                    let named = live(&key);
+                    done.live += u64::from(named);
+                    old && !named
+                } else {
+                    continue;
+                };
+                if !goes {
+                    done.kept += 1;
+                    done.kept_bytes += meta.len();
+                } else if std::fs::remove_file(file.path()).is_ok() {
+                    done.removed += 1;
+                    done.removed_bytes += meta.len();
+                } else {
+                    done.failed += 1;
+                }
+            }
+        }
+        done
     }
 }
 
@@ -508,6 +608,112 @@ mod tests {
             drop(second_root);
             assert!(!first_root_path.exists(), "first temp cache dir not cleaned up");
             assert!(!second_root_path.exists(), "second temp cache dir not cleaned up");
+        }
+    }
+
+    /// [`Cache::prune`]: what goes and what stays.
+    mod prune {
+        use super::*;
+        use std::collections::HashSet;
+        use std::time::{Duration, SystemTime};
+
+        fn age(path: &Path, by: Duration) {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - by).unwrap();
+        }
+
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+        #[test]
+        fn old_entries_no_one_names_go_and_the_rest_stay() {
+            let dir = TestDir::new();
+            let cache = &dir.0;
+            let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+            let live_old = cache.get_or_convert(&converter, b"live and old").unwrap();
+            let stale_old = cache.get_or_convert(&converter, b"stale and old").unwrap();
+            let stale_new = cache.get_or_convert(&converter, b"stale and new").unwrap();
+            age(&live_old, 10 * DAY);
+            age(&stale_old, 10 * DAY);
+            let live: HashSet<[u8; 32]> = [*CacheKey::new(&converter, b"live and old").as_bytes()].into();
+
+            let done = cache.prune(|k| live.contains(k), SystemTime::now() - 2 * DAY, || false);
+
+            assert!(live_old.is_file(), "a live entry is kept however old");
+            assert!(!stale_old.exists(), "an old entry no one names goes");
+            assert!(stale_new.is_file(), "an entry written lately is kept");
+            assert_eq!((done.removed, done.kept, done.failed, done.live), (1, 2, 0, 1));
+            assert_eq!(done.removed_bytes, b"stale and old".len() as u64);
+            // The cache still converts the key it lost.
+            let again = cache.get_or_convert(&converter, b"stale and old").unwrap();
+            assert_eq!(std::fs::read(again).unwrap(), b"stale and old");
+        }
+
+        #[test]
+        fn old_leftover_temporary_files_go() {
+            let dir = TestDir::new();
+            let sub = dir.0.root.join("ab");
+            std::fs::create_dir_all(&sub).unwrap();
+            let old = sub.join(".tmp-1-1");
+            let new = sub.join(".tmp-1-2");
+            std::fs::write(&old, b"junk").unwrap();
+            std::fs::write(&new, b"junk").unwrap();
+            age(&old, 10 * DAY);
+
+            let done = dir.0.prune(|_| false, SystemTime::now() - 2 * DAY, || false);
+
+            assert!(!old.exists());
+            assert!(new.is_file(), "a write may still be under way");
+            assert_eq!((done.removed, done.kept), (1, 1));
+        }
+
+        #[test]
+        fn files_and_folders_that_are_not_entries_are_left() {
+            let dir = TestDir::new();
+            let root = &dir.0.root;
+            let keep = [
+                root.join("notes.txt"),
+                root.join("ab").join("short"),
+                root.join("ab").join("Z".repeat(62)),
+                root.join("abc").join("0".repeat(62)),
+                root.join("zz").join("0".repeat(62)),
+            ];
+            for path in &keep {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"x").unwrap();
+                age(path, 10 * DAY);
+            }
+            std::fs::create_dir_all(root.join("cd").join("e".repeat(62))).unwrap();
+
+            let done = dir.0.prune(|_| false, SystemTime::now() - 2 * DAY, || false);
+
+            for path in &keep {
+                assert!(path.is_file(), "{} is no entry and must stay", path.display());
+            }
+            assert!(root.join("cd").join("e".repeat(62)).is_dir());
+            assert_eq!(done, Pruned::default());
+        }
+
+        #[test]
+        fn a_stop_ends_the_walk_before_any_removal() {
+            let dir = TestDir::new();
+            let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+            let path = dir.0.get_or_convert(&converter, b"stale").unwrap();
+            age(&path, 10 * DAY);
+
+            let done = dir.0.prune(|_| false, SystemTime::now() - 2 * DAY, || true);
+
+            assert!(path.is_file());
+            assert_eq!(done, Pruned::default());
+        }
+
+        #[test]
+        fn a_place_names_the_key_written_there() {
+            let converter = KeyHelper;
+            let key = CacheKey::new(&converter, b"some input");
+            let hex = key.to_hex();
+            assert_eq!(key_of_place(&hex[..2], &hex[2..]), Some(*key.as_bytes()));
+            assert_eq!(key_of_place(&hex[..3], &hex[3..]), None);
+            assert_eq!(key_of_place(&hex[..2].to_uppercase(), &hex[2..]), None);
         }
     }
 }

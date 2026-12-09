@@ -1929,6 +1929,9 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    // Every program the title has created has its translation now: the
+                    // translations of older builds can go (in the background, later).
+                    crate::shader_cache::prune_stale();
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
