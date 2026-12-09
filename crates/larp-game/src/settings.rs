@@ -59,8 +59,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// Story-driven season cycle and stale weather lock fix
-    /// (`larp_hle::weatherfix`): 0 off, 1 on (default on).
+    /// The dynamic weather and season fixes (`apps/larp` `weather.rs`), patched in once before the
+    /// title runs: 0 off, 1 on (default on).
     WeatherFix,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
@@ -508,10 +508,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather_fix",
         page: Page::Picture,
         label: "Dynamic weather fix",
-        about: "Fixes stuck sunny weather so seasons, rain, storms, and hurricanes follow story progress, and clears stale weather locks. Build 1.0.2.1 only.",
+        about: "Weather progresses and seasons follow story progress again: timed weather no longer leaves a permanent forced-weather lock, and weather left frozen by a finished script is released in free roam (never during missions). Game build 1.0.2.1 only.",
         target: Target::WeatherFix,
         choices: SWITCH,
-        when: When::Now,
+        when: When::Start("the title's code is patched for it once, before it runs"),
         env: Some("LARP_WEATHER_FIX"),
     },
     Setting {

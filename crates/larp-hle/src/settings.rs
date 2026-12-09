@@ -404,7 +404,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::WeatherFix => crate::weatherfix::set(value.is_none_or(|v| v >= 0.5)),
+        // Read once, before the title runs, by `apps/larp` `weather.rs` through [`weather_fix_on`].
+        Target::WeatherFix => {}
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -610,6 +611,18 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     s.opts
         .iter()
         .find(|o| o.def.target == Target::ScreenEffect(effect))
+        .and_then(Opt::written)
+        .is_none_or(|v| v >= 0.5)
+}
+
+/// Whether the `weather_fix` option leaves the dynamic weather fix on (its default): read once by
+/// `apps/larp` `weather.rs` before the title runs.
+pub fn weather_fix_on() -> bool {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return true };
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::WeatherFix)
         .and_then(Opt::written)
         .is_none_or(|v| v >= 0.5)
 }
