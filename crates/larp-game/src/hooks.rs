@@ -2154,8 +2154,8 @@ impl AimVignette {
 /// and progression-season desync bugs at runtime without modifying any
 /// title files or saves.
 ///
-/// From DropItLikeItsHot (github.com/RicerBoy/DropItLikeItsHot, larp-dilih 1.2.4.2, commit 6b9db2a),
-/// by sov87 (DILIH PR #209, github.com/sov87/larp-weather-fix), GPL-3.0-or-later.
+/// From sov87's larp-weather-fix (github.com/sov87/larp-weather-fix, commit 4a675df),
+/// by sov87, GPL-3.0-or-later.
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {
     /// Inside `SET_WEATHER_TYPE`: replaces hardcoded `mov r8b, 1` with

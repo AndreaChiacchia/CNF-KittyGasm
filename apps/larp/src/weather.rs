@@ -8,8 +8,8 @@
 //! Enabled by default on builds with a weather hook table; set
 //! `LARP_WEATHER_FIX=0` to disable.
 //!
-//! From DropItLikeItsHot (github.com/RicerBoy/DropItLikeItsHot, larp-dilih 1.2.4.2, commit 6b9db2a),
-//! by sov87 (DILIH PR #209, github.com/sov87/larp-weather-fix), GPL-3.0-or-later.
+//! From sov87's larp-weather-fix (github.com/sov87/larp-weather-fix, commit 4a675df),
+//! by sov87, GPL-3.0-or-later.
 //! In CNF-KittyGasm the `weather_fix` option (settings file, F10) turns it off too, at the next start.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};

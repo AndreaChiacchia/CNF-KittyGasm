@@ -170,7 +170,7 @@ change, and run the checks before submitting it.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-- **[DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-dilih) and sov87 ([larp-weather-fix](https://github.com/sov87/larp-weather-fix), DILIH PR #209) (`GPL-3.0-or-later`) for the dynamic weather and season fix.
+- **[larp-weather-fix](https://github.com/sov87/larp-weather-fix)** by sov87 (`GPL-3.0-or-later`) for the dynamic weather and season fix.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 
