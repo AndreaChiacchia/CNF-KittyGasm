@@ -29,7 +29,7 @@ internal sealed record UpdateCheckResult(
 internal static class Updater
 {
     public const string LauncherVersion = "1.0.9";
-    public const string RepoOwner = "hawttawtyprincess";
+    public const string RepoOwner = "AndreaChiacchia";
     public const string RepoName = "CNF-KittyGasm";
 
     private static readonly string LatestReleaseWebUrl =
