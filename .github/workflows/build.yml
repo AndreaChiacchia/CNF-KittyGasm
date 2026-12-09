@@ -1,0 +1,49 @@
+name: Build larp.exe and CnfLauncher.exe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the Rust version; this installs it.
+      - name: Rust toolchain
+        run: rustup show
+
+      # The project's own release build: larp.exe without build-machine paths
+      # (it also compiles the replacement shaders into target\shader-replace).
+      - name: Build larp.exe
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-release.ps1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # The launcher, published as the release ships it (tools\package-release.ps1).
+      - name: Build CnfLauncher.exe
+        shell: pwsh
+        run: >
+          dotnet publish launcher/CnfLauncher/CnfLauncher.csproj -c Release -r win-x64 --self-contained
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out/launcher
+
+      - name: Lay out the files as in an install
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/package/bin | Out-Null
+          Copy-Item target/release/larp.exe out/package/bin/larp.exe
+          Copy-Item -Recurse target/shader-replace out/package/bin/shader-replace
+          Copy-Item out/launcher/CnfLauncher.exe out/package/CnfLauncher.exe
+          "CNF-KittyGasm (AndreaChiacchia fork, $(git rev-parse --short HEAD)) - bin\larp.exe" | Set-Content -Encoding ascii out/package/BUILD.txt
+          Get-ChildItem -Recurse out/package -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring((Resolve-Path out/package).Path.Length + 1) } | Set-Content -Encoding ascii out/package/SHA256SUMS.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnf-kittygasm-build
+          path: out/package
+          if-no-files-found: error
