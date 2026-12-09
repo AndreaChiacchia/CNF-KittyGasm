@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <AssemblyName>CnfLauncher</AssemblyName>
-    <Version>1.0.9</Version>
+    <Version>1.1.0</Version>
     <Product>CNF-KittyGasm</Product>
     <AssemblyTitle>GTA VI — CNF-KittyGasm</AssemblyTitle>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>

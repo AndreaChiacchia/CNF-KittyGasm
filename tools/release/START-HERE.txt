@@ -1,4 +1,4 @@
-CNF-KittyGasm v1.0.9 - FULL package (first install)
+CNF-KittyGasm v1.1.0 - FULL package (first install)
 
 No game files are included. You need your own legally owned copy of the game.
 
@@ -17,3 +17,8 @@ No game files are included. You need your own legally owned copy of the game.
 
 Updating later: use the Update button in the launcher, or extract the
 CNF-KittyGasm-vX.Y.Z-update.zip into this CNF-Larp folder.
+
+Updating from v1.0.x to v1.1.0: one shader rebuild on first start. The shader
+translator changed (merged with upstream larp, AMD release 1.2.4), so the first launch after
+updating rebuilds the shader cache once, as on a first install, and takes a while. Your
+saves, settings and texture cache are kept; later launches are fast again.
