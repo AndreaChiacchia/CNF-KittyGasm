@@ -431,18 +431,25 @@
                                                 Content="↻ Update"
                                                 Style="{StaticResource SecondaryButton}"
                                                 Padding="10,9"
-                                                Margin="0,0,5,0"
+                                                Margin="0,0,4,0"
                                                 ToolTip="Check GitHub for CNF-KittyGasm updates"
                                                 Click="UpdateButton_Click"/>
                                         <Button x:Name="BugButton"
                                                 Content="Bug"
                                                 Style="{StaticResource SecondaryButton}"
                                                 Padding="9,9"
-                                                Margin="0,0,5,0"
+                                                Margin="0,0,4,0"
                                                 ToolTip="Package redacted logs (larp zip-logs) and open a pre-filled GitHub bug report"
                                                 Click="BugButton_Click"/>
-                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenLog_Click"/>
-                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenSettings_Click"/>
+                                        <Button x:Name="ClearCacheButton"
+                                                Content="Cache"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Padding="9,9"
+                                                Margin="0,0,4,0"
+                                                ToolTip="Clear the shader cache (troubleshooting only: the next start translates every shader again, about 8 minutes). Old translations are already removed automatically."
+                                                Click="ClearCacheButton_Click"/>
+                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,4,0" Click="OpenLog_Click"/>
+                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,4,0" Click="OpenSettings_Click"/>
                                         <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="9,9" Click="Close_Click"/>
                                     </StackPanel>
                                 </Grid>

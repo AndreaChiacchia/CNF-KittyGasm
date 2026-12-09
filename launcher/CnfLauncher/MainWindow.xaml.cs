@@ -119,6 +119,40 @@ public partial class MainWindow : Window
                     });
                     break;
                 }
+                if (args[i] == "--test-shader-cache")
+                {
+                    // Builds a throwaway cache in a temp folder, measures it, clears it the way the Cache button does
+                    // (with a leftover aside folder of an earlier cut-short clear), and reports to <file>. The install's
+                    // own cache is not touched.
+                    verifyUi = true;
+                    var outPath = args[i + 1];
+                    var sb = new StringBuilder();
+                    var temp = Path.Combine(Path.GetTempPath(), "cnf-shader-cache-test-" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        var dir = Path.Combine(temp, "cache", "shaders");
+                        for (var d = 0; d < 3; d++)
+                        {
+                            var sub = Directory.CreateDirectory(Path.Combine(dir, $"{d:x2}"));
+                            for (var f = 0; f < 4; f++) File.WriteAllBytes(Path.Combine(sub.FullName, new string((char)('a' + f), 62)), new byte[100]);
+                        }
+                        var leftover = Directory.CreateDirectory(Path.Combine(temp, "cache", "shaders-clearing-20000101000000", "00"));
+                        File.WriteAllBytes(Path.Combine(leftover.FullName, "x"), new byte[50]);
+                        File.SetAttributes(Path.Combine(dir, "00", new string('a', 62)), FileAttributes.ReadOnly);
+                        var (files, bytes) = ShaderCache.Measure(dir);
+                        sb.AppendLine($"measured={files} files {bytes} bytes");
+                        var (removed, freed) = ShaderCache.Clear(dir);
+                        sb.AppendLine($"cleared={removed} files {freed} bytes");
+                        var left = Directory.EnumerateFileSystemEntries(Path.Combine(temp, "cache")).Select(Path.GetFileName);
+                        sb.AppendLine("left_in_cache=" + string.Join(",", left));
+                        sb.AppendLine((files == 12 && bytes == 1200 && removed == 13 && freed == 1250 && !left.Any()) ? "result=ok" : "result=FAILED");
+                    }
+                    catch (Exception ex) { sb.AppendLine("result=FAILED " + ex.Message); }
+                    finally { try { Directory.Delete(temp, recursive: true); } catch { } }
+                    File.WriteAllText(outPath, sb.ToString());
+                    Close();
+                    break;
+                }
                 if (args[i] == "--test-hw")
                 {
                     verifyUi = true;
@@ -1045,6 +1079,67 @@ public partial class MainWindow : Window
         finally
         {
             BugButton.IsEnabled = !_running;
+        }
+    }
+
+    private bool _clearingCache;
+
+    /// <summary>
+    /// Troubleshooting: removes the whole translated-shader cache after saying its size and what clearing costs.
+    /// Refused while the game runs. Old builds' translations need no button: larp removes them itself.
+    /// </summary>
+    private async void ClearCacheButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_clearingCache || _updating) return;
+        if (_running || ShaderCache.GameRunning())
+        {
+            MessageBox.Show("Close the game first: the shader cache is in use while it runs.",
+                "CNF-KittyGasm — Shader cache", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dir = ShaderCache.Dir(CnfRoot);
+        _clearingCache = true;
+        ClearCacheButton.IsEnabled = false;
+        StatusText.Foreground = (Brush)FindResource("TextMuted");
+        StatusText.Text = "Measuring the shader cache…";
+        try
+        {
+            var (files, bytes) = await Task.Run(() => ShaderCache.Measure(dir));
+            if (files == 0)
+            {
+                StatusText.Text = "The shader cache is empty.";
+                return;
+            }
+            var answer = MessageBox.Show(
+                $"The shader cache holds {files:N0} files ({ShaderCache.Size(bytes)}).\n\n" +
+                "Clearing it is for troubleshooting, e.g. graphics glitches or crashes that started after a driver update. " +
+                "Translations from older versions are already removed automatically a few minutes into each session.\n\n" +
+                "The next start translates every shader again: about 8 minutes at the menu, using every CPU core.\n\n" +
+                "Clear the shader cache now?",
+                "CNF-KittyGasm — Shader cache", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+            {
+                StatusText.Text = $"Shader cache kept ({files:N0} files, {ShaderCache.Size(bytes)}).";
+                return;
+            }
+            PlayButton.IsEnabled = false;
+            var progress = new Progress<long>(n => StatusText.Text = $"Clearing the shader cache… {n:N0} of {files:N0} files");
+            var (removed, freed) = await Task.Run(() => ShaderCache.Clear(dir, progress));
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = removed >= files
+                ? $"✓ Shader cache cleared ({ShaderCache.Size(freed)} freed). The next start rebuilds shaders (about 8 minutes)."
+                : $"✓ Shader cache cleared: {removed:N0} of {files:N0} files ({ShaderCache.Size(freed)}); the rest were in use.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            StatusText.Text = "✕ Could not clear the shader cache: " + ex.Message.Split('\n')[0];
+        }
+        finally
+        {
+            _clearingCache = false;
+            ClearCacheButton.IsEnabled = true;
+            if (!_running) RefreshGameStatus();
         }
     }
 
