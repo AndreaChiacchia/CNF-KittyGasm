@@ -276,7 +276,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };
@@ -728,6 +728,26 @@ mod tests {
         }
         assert_eq!(classify_driver_seat(None), Seat::Driver);
         assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+    }
+
+    #[test]
+    fn helicopter_model_uses_aircraft_controls() {
+        // (Upstream #3864, Kadir Ates, through KittyGasm's seat classification: the model type
+        // read from memory by `vehicle_model_type`, which clears the pointer's low four flag
+        // bits, then `classify_driver_seat`.)
+        #[repr(align(16))]
+        struct Vehicle([u8; 0x30]);
+
+        let mut vehicle = Vehicle([0; 0x30]);
+        let mut model = [0u32; 0x80];
+        model[0x99 / 4] = u32::from_ne_bytes([0, MODEL_TYPE_VEHICLE, 0, 0]);
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+        for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
+            model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
+            // SAFETY: vehicle and model cover the offsets read by vehicle_model_type.
+            let seat = classify_driver_seat(unsafe { vehicle_model_type(vehicle.0.as_ptr() as u64) });
+            assert_eq!(seat == Seat::AircraftPilot, aircraft, "vehicle type {vehicle_type}");
+        }
     }
 
     #[test]

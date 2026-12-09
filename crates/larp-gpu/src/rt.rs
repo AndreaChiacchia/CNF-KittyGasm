@@ -2877,6 +2877,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         let mut before = vec![uav_barrier(Some(&from_resource))];
         if resource.as_raw() != from_resource.as_raw() {

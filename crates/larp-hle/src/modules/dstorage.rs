@@ -329,24 +329,45 @@ enum Io {
 }
 
 impl Io {
-    fn chosen() -> Io {
-        static CHOSEN: OnceLock<Io> = OnceLock::new();
-        *CHOSEN.get_or_init(|| {
+    /// `LARP_DSTORAGE_IO` as asked: `None` when unset (or not one of the four), where each
+    /// file is read as its drive suits ([`Io::for_drive`]).
+    fn asked() -> Option<Io> {
+        static ASKED: OnceLock<Option<Io>> = OnceLock::new();
+        *ASKED.get_or_init(|| {
             let io = match std::env::var("LARP_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
-                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
-                Ok(v) if v.eq_ignore_ascii_case("direct") => Io::Direct,
-                _ => Io::One,
+                Ok(v) if v.eq_ignore_ascii_case("one") => Some(Io::One),
+                Ok(v) if v.eq_ignore_ascii_case("handles") => Some(Io::Handles),
+                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Some(Io::Overlapped),
+                Ok(v) if v.eq_ignore_ascii_case("direct") => Some(Io::Direct),
+                _ => None,
             };
-            tracing::info!(?io, "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct)");
+            tracing::info!(
+                ?io,
+                "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct; unset: \
+                 handles on a drive that does not seek, one otherwise)"
+            );
             io
         })
+    }
+
+    /// How a file is read: as asked, else (unset) a handle for each worker on a drive known
+    /// not to seek (`seeks`: `Some(false)`), the title's one handle on a drive that seeks or
+    /// one the host can't tell. Upstream #3951 (Dr.Jumbled) measured side-by-side reads on
+    /// NVMe at 0.54 -> 0.12 ms a request and Submit-to-completion p99 329 -> 89 ms; a
+    /// spinning disk would pay for the seeks instead.
+    fn for_drive(asked: Option<Io>, seeks: Option<bool>) -> Io {
+        asked.unwrap_or(if seeks == Some(false) { Io::Handles } else { Io::One })
     }
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
-        File::with_io(file, id, Io::chosen())
+        let asked = Io::asked();
+        // (The drive is asked only where the switch leaves it to the drive.)
+        let seeks = if asked.is_none() { seek_penalty(&file) } else { None };
+        let io = Io::for_drive(asked, seeks);
+        tracing::debug!(?io, seek_penalty = ?seeks, "dstorage: a file is read");
+        File::with_io(file, id, io)
     }
 
     fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
@@ -457,6 +478,68 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     }
     // SAFETY: a handle just opened, ours alone.
     Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where reads side by side
+/// could cost more seeks than they save. `None` if the host can't tell. From upstream #3951
+/// (Dr.Jumbled; a reviewer's request: rotational drives keep reading one at a time).
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 /// A read through a handle opened for overlapped reads, waited for.
@@ -2882,6 +2965,30 @@ mod queue_tests {
 
     /// A mip range's transient buffer, as the title's streaming asks for one
     /// (upstream #2231's test helper).
+    /// One at a time for the tests that hand out a mip buffer (upstream #3216, Jeff Mitchell).
+    /// They ask `larp_gpu::mips` what lies at their buffer's address after it is freed, and that
+    /// table is the process's: run together, one test's new buffer can be given the address
+    /// another's has just left, which then reads as a buffer where the test expects the title's
+    /// own memory (4 of 300 runs failed before).
+    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Unset, a file is read side by side only on a drive known not to seek (upstream #3951);
+    /// `LARP_DSTORAGE_IO` wins on any drive.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        assert_eq!(Io::for_drive(None, Some(false)), Io::Handles);
+        assert_eq!(Io::for_drive(None, Some(true)), Io::One);
+        assert_eq!(Io::for_drive(None, None), Io::One);
+        for asked in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            for seeks in [Some(false), Some(true), None] {
+                assert_eq!(Io::for_drive(Some(asked), seeks), asked);
+            }
+        }
+    }
+
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
@@ -2913,6 +3020,7 @@ mod queue_tests {
     /// and its transient buffer goes.
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         enqueue_request(q, &mip_read(ptr));
@@ -2931,6 +3039,7 @@ mod queue_tests {
     /// failed outside the scheduler's lock.
     #[test]
     fn closing_a_lane_hands_back_submitted_unstarted_mip_destinations() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         enqueue_request(q, &mip_read(ptr));
@@ -2964,6 +3073,7 @@ mod queue_tests {
     /// at once, and a mip read among them lands failed.
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _one = mip_buffers();
         let q = queue_for_test();
         close(q);
         let (handle, ptr) = mip_handle_with_buffer(64);

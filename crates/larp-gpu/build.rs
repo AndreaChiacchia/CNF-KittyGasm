@@ -16,6 +16,12 @@ fn main() {
     let digest = src_hash::digest(&root, &[std::path::PathBuf::from("src/shader_cache.rs")])
         .expect("src/shader_cache.rs read");
     println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={digest}");
+    // The directory line covers files added or removed; these name the files
+    // compiled below and the header both of them include, so an edit of one
+    // reruns the build even where a directory timestamp would not.
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
+    println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

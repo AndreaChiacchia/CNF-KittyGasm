@@ -17,8 +17,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 mod convolution;
 mod fft;
