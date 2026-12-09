@@ -201,25 +201,54 @@ pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
+    // From bandaid (dasidk/bandaid 1.0.7, `LARP_QOS=high`; GPL-3.0-or-later): the process
+    // also opts out of the system's throttling of its execution speed, so Windows keeps it at
+    // High quality of service whatever its window's state. Without it a window that is only
+    // visible is Medium and one covered or minimized Low (EcoQoS), and on a processor with
+    // efficiency cores (Core Ultra, 12th gen on) the scheduler then prefers those for its
+    // threads. `LARP_QOS=system` (or `0`, `off`): left to the system's own heuristics.
+    let qos = qos_high(std::env::var("LARP_QOS").ok().as_deref());
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            | if qos { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
+    let set = unsafe {
+        let set = SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
+        ) != 0;
         timeBeginPeriod(1);
-    }
+        set
+    };
+    tracing::info!(
+        set,
+        qos,
+        "process power throttling off for timer resolution{} (LARP_QOS=system: left to the system)",
+        if qos { " and execution speed (High quality of service)" } else { "" }
+    );
     ahead_of_other_programs();
+}
+
+/// Whether the process asks for High quality of service ([`use_console_timers`]):
+/// unset, `high`, `1` or `on` yes; `system`, `0` or `off` no; anything else yes, with a
+/// warning.
+fn qos_high(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("" | "high" | "1" | "on") => true,
+        Some(v) if ["system", "0", "off"].iter().any(|off| v.eq_ignore_ascii_case(off)) => false,
+        Some(other) => {
+            tracing::warn!("LARP_QOS={other}: not known (high, system); High quality of service kept");
+            true
+        }
+    }
 }
 
 /// The title's streaming thread runs below normal priority (on the console
@@ -247,4 +276,19 @@ fn ahead_of_other_programs() {
         set,
         "the process runs above normal priority (LARP_PROCESS_PRIORITY=normal: not)"
     );
+}
+
+#[cfg(test)]
+mod qos_tests {
+    use super::qos_high;
+
+    #[test]
+    fn high_unless_left_to_the_system() {
+        for on in [None, Some(""), Some("high"), Some("1"), Some("on"), Some(" high "), Some("bogus")] {
+            assert!(qos_high(on), "{on:?}");
+        }
+        for off in [Some("system"), Some("0"), Some("off"), Some("OFF"), Some(" System ")] {
+            assert!(!qos_high(off), "{off:?}");
+        }
+    }
 }
