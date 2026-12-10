@@ -2207,8 +2207,8 @@ fn next(worker: usize) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: one for each logical processor the
-/// PC has, 2 to 32, at the menu and in play alike, as far as its memory
-/// lets ([`default_workers_for`]). A worker is busy for the whole of a
+/// PC has, or half of them on a PC with 16 GB or less, at the menu and in
+/// play alike ([`default_workers_for`]). A worker is busy for the whole of a
 /// compile (the driver's compiler runs on the calling thread), and the
 /// workers stay below the title's threads' priority, so they take only the
 /// time the title leaves; with a warm cache they have nothing to do. On a
@@ -2237,7 +2237,7 @@ fn worker_count() -> (usize, usize) {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        Some("max" | "full") => Some(logical.max(2)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
@@ -2285,9 +2285,10 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Default pipeline compiler worker count: one for each logical processor,
-/// 2 to 32, capped by physical RAM ([`memory_cap`]) so concurrent D3D12
-/// driver compiles do not exhaust system memory or thrash the pagefile.
+/// Default pipeline compiler worker count: one for each logical processor
+/// on a PC with more than 16 GB, half of them on one with 16 GB or less (or
+/// whose memory is not known), so concurrent D3D12 driver compiles do not
+/// exhaust its memory or thrash the pagefile. At least 2.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
@@ -2296,19 +2297,9 @@ fn total_ram_gib() -> Option<u64> {
 /// 24 threads with 32 GiB: 24 workers, 4 min 21 s and about 11 GB private
 /// at most (the driver's cache empty, larp's own warm).
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 32).min(memory_cap(ram_gib)).max(2)
-}
-
-/// The most workers a PC's memory lets compile at once.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    // (A PC sold with n GiB reports a little under it: 31 for 32.)
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 8,
-        Some(gb) if gb <= 32 => 24,
-        Some(_) => 32,
-        None => 8,
-    }
+    // (A PC sold with n GiB reports a little under it: 15 for 16.)
+    let half = !matches!(ram_gib, Some(gb) if gb > 16);
+    if half { logical / 2 } else { logical }.max(2)
 }
 
 /// How many workers make pipelines while the title is held at its menu
@@ -3695,22 +3686,20 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // One for each logical processor where the memory lets it
-        // (32 GiB reports as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 12);
+        // More than 16 GB: one for each logical processor, however many.
         assert_eq!(default_workers_for(24, Some(31)), 24);
-        assert_eq!(default_workers_for(24, Some(32)), 24);
-        assert_eq!(default_workers_for(16, Some(63)), 16);
-        // Less memory, fewer.
-        assert_eq!(default_workers_for(24, Some(15)), 4);
-        assert_eq!(default_workers_for(24, Some(23)), 8);
-        assert_eq!(default_workers_for(32, Some(31)), 24);
-        assert_eq!(default_workers_for(12, None), 8);
-        // Never more than 32, never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(32, Some(63)), 32);
-        assert_eq!(default_workers_for(64, Some(255)), 32);
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 4);
+        assert_eq!(default_workers_for(12, Some(31)), 12);
+        assert_eq!(default_workers_for(24, Some(17)), 24);
+        assert_eq!(default_workers_for(64, Some(63)), 64);
+        assert_eq!(default_workers_for(128, Some(255)), 128);
+        // 16 GB or less (reported as 15 or 16), or not known: half.
+        assert_eq!(default_workers_for(24, Some(15)), 12);
+        assert_eq!(default_workers_for(24, Some(16)), 12);
+        assert_eq!(default_workers_for(16, Some(7)), 8);
+        assert_eq!(default_workers_for(24, None), 12);
+        // Never fewer than 2.
+        assert_eq!(default_workers_for(1, Some(31)), 2);
+        assert_eq!(default_workers_for(3, Some(15)), 2);
     }
 
     fn pending(stage: &'static str, name: &str, bytes: usize) -> Arc<Pending> {
