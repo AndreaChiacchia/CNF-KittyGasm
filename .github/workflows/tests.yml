@@ -1,8 +1,10 @@
-name: Tests of the bandaid ports
+name: Tests of the ported fixes
 
-# Runs only the tests of the files the bandaid ports touch (pager, mips,
-# dstorage). None of them needs a graphics card. Delete this file before
-# merging if main should not run it.
+# Runs the tests of the code the ports touch: the bandaid CPU ports (pager,
+# mips, dstorage), the AMD kill form (larpcity/larp#3535) and the thick 3D
+# texture layout (larpcity/larp#5305). None needs a graphics card. Each step
+# fails if its filter matched no test, and writes cargo's result line to the
+# run's summary page.
 
 on:
   push:
@@ -18,8 +20,6 @@ jobs:
       - name: Rust toolchain
         run: rustup show
 
-      # Each step fails if its filter matched no test, and writes cargo's
-      # result line to the run's summary page.
       - name: larp-gpu tests (pager, mips)
         shell: bash
         run: |
@@ -36,4 +36,22 @@ jobs:
           cargo test -p larp-hle --lib -- modules::dstorage:: 2>&1 | tee out.txt
           line=$(grep '^test result:' out.txt)
           echo "larp-hle (dstorage): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
+
+      - name: larp-shader tests (LARP_NO_LIVE_QUADS / LARP_KILLS_GO_ON)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-shader --lib -- no_live_quads_tests 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-shader (no_live_quads_tests): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
+
+      - name: larp-formats tests (texture)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-formats --lib -- texture:: 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-formats (texture::): $line" >> "$GITHUB_STEP_SUMMARY"
           echo "$line" | grep -qv ' 0 passed'
