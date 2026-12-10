@@ -635,6 +635,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
+    rate::note(count);
     if count >= REPORT_FROM && count.is_power_of_two() {
         tracing::debug!(
             emulated = count,
@@ -644,6 +645,42 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     -1
+}
+
+/// The exceptions handled a second and the bytes zeroed, said every 30 s
+/// at info level: how much the trap costs a run, which says whether a
+/// zeroing loop replaced in the title's code (bandaid's
+/// `LARP_PATCH_CLZERO`, after darner) would be worth its risk. No lock and
+/// no allocation on the path of every exception: a clock read and a compare.
+#[cfg(windows)]
+mod rate {
+    use super::{EMULATED, ZEROED};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    const EVERY: u64 = 30;
+    static START: OnceLock<Instant> = OnceLock::new();
+    /// Seconds since `START` at which the next line is said; the counts then.
+    static NEXT: AtomicU64 = AtomicU64::new(EVERY);
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    pub(super) fn note(count: u64) {
+        let now = START.get_or_init(Instant::now).elapsed().as_secs();
+        let next = NEXT.load(Relaxed);
+        if now < next || NEXT.compare_exchange(next, now + EVERY, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let zeroed = ZEROED.load(Relaxed);
+        let span = (now + EVERY).saturating_sub(next).max(1);
+        let (was, was_zeroed) = (LAST[0].swap(count, Relaxed), LAST[1].swap(zeroed, Relaxed));
+        tracing::info!(
+            per_s = (count - was) / span,
+            zeroed_mib_per_s = ((zeroed - was_zeroed) >> 20) / span,
+            total = EMULATED.load(Relaxed),
+            "console instructions done in software: exceptions a second and MiB zeroed a second since the last line"
+        );
+    }
 }
 
 /// Does `op`'s work on `ctx`, `next` the address after it. False when it
