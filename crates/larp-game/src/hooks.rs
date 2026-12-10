@@ -338,6 +338,33 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The title's record sets, kept from passing their 16-bit capacity
+/// (`apps/larp` `record_guard.rs`). A set (0x30 bytes: +8 buffer, +0x24
+/// count, +0x26 bytes used, +0x28 capacity, +0x2a flags, u16 each) grows in
+/// `+0x4DA2E30`, which computes the new capacity in 32 bits and stores it
+/// with a 16-bit move (`mov [r14+28h], di` at `+0x4DA2EB0`): once a set's
+/// records pass 0xFFE0 bytes its capacity wraps to a few bytes and the next
+/// pushes write about 64 KiB below its buffer. Type-0x1a records (48 bytes,
+/// pushed only by `+0x4E4E010`) are the one kind the compaction's dedup
+/// keeps (`cmp bl, 1Ah; je` at `+0x4E4E59E`), so a long session fills a
+/// set with them: 1,365 reach 0xFFF0. Found by GIMZZY (GimzzyLarp V4,
+/// `recguard.rs`, GPL-3.0-or-later); the sites as upstream's
+/// `zeref/fix-recset-16bit-overflow-guard` (714178537, ZerefDragnee1l) and
+/// darner (`e41113d2c`, Lucid) list them.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSetGuard {
+    /// The type-0x1a pusher (`rcx` the set): push r14, rsi, rdi, rbx; sub
+    /// rsp, 28h.
+    pub pusher: Function,
+    /// The title's kill of one record (`fn(record)`) and compaction of a
+    /// set (`fn(set)`).
+    pub kill: usize,
+    pub compact: usize,
+    /// Every place the guard relies on, `(rva, bytes, what)`, compared with
+    /// the mapped image before the hook goes in.
+    pub checks: &'static [(usize, &'static [u8], &'static str)],
+}
+
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
 /// the slot ensure reads a slot's two sizes outside the allocator's lock and
 /// only then runs helpers that each lock around themselves, so two workers
@@ -1318,6 +1345,8 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// The record sets' 16-bit capacity (`apps/larp` `record_guard.rs`).
+    pub record_set_guard: Option<RecordSetGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1790,6 +1819,43 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    record_set_guard: Some(RecordSetGuard {
+        pusher: Function {
+            rva: 0x4E4_E010,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        kill: 0x4E4_E790,
+        compact: 0x529_6600,
+        checks: &[
+            (
+                0x4E4_E010,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4D, 0x89, 0xCE, 0x4C, 0x89, 0xC3, 0x41,
+                    0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x63, 0x4D, 0xF5, 0xFF,
+                ],
+                "type-0x1a pusher",
+            ),
+            (
+                0x4E4_E790,
+                &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1A,
+                    0x25, 0xFF, 0xEF, 0x00, 0x00, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x41, 0x0F, 0x00,
+                    0x66, 0x89, 0x41, 0x0C,
+                ],
+                "record kill",
+            ),
+            (0x4E4_E7BA, &[0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF], "record kill's release call"),
+            (
+                0x529_6600,
+                &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x18],
+                "record-set compaction",
+            ),
+            (0x4DA_2EAC, &[0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28], "grow's 16-bit capacity store"),
+            (0x4E4_E59E, &[0x80, 0xFB, 0x1A, 0x74, 0xB8], "dedup's type-0x1a exemption"),
+            (0x4E4_DF49, &[0xE8, 0xC2, 0x00, 0x00, 0x00], "the pusher's caller"),
+        ],
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
