@@ -659,6 +659,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
+    rate::site(rip, name);
     rate::note(count);
     if count >= REPORT_FROM && count.is_power_of_two() {
         tracing::debug!(
@@ -689,6 +690,55 @@ mod rate {
     static NEXT: AtomicU64 = AtomicU64::new(EVERY);
     static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+    /// The addresses that fault, each with its kind's name and its count:
+    /// which instructions cost the run, said in the line below (the busiest
+    /// few). A fixed table claimed with a compare-exchange; past it, `OTHER`.
+    const SITES: usize = 64;
+    static AT: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static COUNT: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static SAID: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static NAME: [std::sync::OnceLock<&'static str>; SITES] = [const { std::sync::OnceLock::new() }; SITES];
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn site(rip: u64, name: &'static str) {
+        for i in 0..SITES {
+            let at = AT[i].load(Relaxed);
+            let mine = at == rip
+                || (at == 0 && match AT[i].compare_exchange(0, rip, Relaxed, Relaxed) {
+                    Ok(_) => true,
+                    Err(other) => other == rip,
+                });
+            if mine {
+                let _ = NAME[i].set(name);
+                COUNT[i].fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        OTHER.fetch_add(1, Relaxed);
+    }
+
+    /// The busiest sites since the last line: `kind@address=a second`.
+    fn busiest(span: u64) -> String {
+        let mut all: Vec<(u64, u64, &str)> = (0..SITES)
+            .filter_map(|i| {
+                let at = AT[i].load(Relaxed);
+                let now = COUNT[i].load(Relaxed);
+                let was = SAID[i].swap(now, Relaxed);
+                (at != 0 && now > was).then(|| (now - was, at, NAME[i].get().copied().unwrap_or("?")))
+            })
+            .collect();
+        all.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = String::new();
+        for (n, at, name) in all.iter().take(6) {
+            out.push_str(&format!("{name}@{at:#x}={} ", n / span));
+        }
+        let other = OTHER.load(Relaxed);
+        if other != 0 {
+            out.push_str(&format!("beyond_table_total={other}"));
+        }
+        out
+    }
+
     pub(super) fn note(count: u64) {
         let now = START.get_or_init(Instant::now).elapsed().as_secs();
         let next = NEXT.load(Relaxed);
@@ -706,6 +756,7 @@ mod rate {
             loops_refused = super::loops::count(&super::loops::REFUSED_N),
             late = super::loops::LATE.load(Relaxed),
             through = super::loops::THROUGH.load(Relaxed),
+            busiest = busiest(span).trim_end(),
             "console instructions done in software: exceptions a second and MiB zeroed a second since the last line; \
              zeroing loops replaced in the title's code (LARP_PATCH_CLZERO) and refused"
         );
