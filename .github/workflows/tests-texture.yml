@@ -1,0 +1,23 @@
+name: Tests of the thick 3D texture port (#5305)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup show
+      # Fails if the filter matched no test; writes cargo's result line to
+      # the run's summary page.
+      - name: larp-formats texture tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-formats --lib -- texture:: 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-formats (texture::): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
