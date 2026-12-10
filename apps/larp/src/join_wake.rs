@@ -14,10 +14,15 @@
 //! spills into. Only the main thread acts (learned at its world join, the
 //! call at +0x67B774); joins on job workers are left alone.
 //!
-//! Every place relied on is compared with the image before either hook goes
-//! in; on another build nothing is placed. Every 30 s a line gives the joins,
-//! the workers woken, and how many joins took 12 ms or more with and without
-//! a wake (`LARP_JOIN_WAKE_MS` moves that mark), for an A/B with `report`.
+//! Every place relied on is compared with the image before the hook goes in;
+//! on another build nothing is placed. Every 30 s a line gives the joins and
+//! the workers woken (`report`: would wake), for an A/B.
+//!
+//! One hook only, at the function's entry. (A first version also hooked the
+//! join's end, inside the function, to time the joins, as the port it
+//! follows does; `callhook`'s thunk takes a function's entry stack, so there
+//! the stack was 8 bytes off its alignment and the first 30 s line, whose
+//! formatting uses aligned SSE stores, faulted: a crash 30 s into play.)
 //!
 //! Found by GIMZZY (GimzzyLarp V4, `joinwake.rs` and the entry hook in
 //! `graphnodes.rs`, GPL-3.0-or-later); re-implemented here after
@@ -26,7 +31,6 @@
 //! and pool layout. Its author notes it helps many-core and Intel hosts most
 //! and can cost a little on an 8-core X3D part.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -58,10 +62,6 @@ impl Mode {
 // The places, as image offsets of the retail build.
 const WAIT_RESET: usize = 0x509_8940;
 const WAIT_RESET_ENTRY: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20]; // push rsi; sub rsp, 20h
-/// The join's end (`mov dword [rcx+48h], 0`, then `jmp short` back).
-const WAIT_END: usize = 0x509_8990;
-const WAIT_END_ENTRY: [u8; 7] = [0xC7, 0x41, 0x48, 0x00, 0x00, 0x00, 0x00];
-const WAIT_END_AFTER: [u8; 2] = [0xEB, 0xB3];
 const CREATE_POOL: usize = 0x582_CAB0;
 const CREATE_POOL_BYTES: [u8; 21] =
     [0x89, 0xC8, 0x49, 0x89, 0xD0, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0x42, 0x32, 0x99, 0x01, 0x48, 0xC1, 0xE0, 0x06, 0x48, 0x01, 0xC1];
@@ -103,25 +103,18 @@ const MAIN_JOIN_RET: u64 = 0x67_B779;
 static MODE: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static MARK_MS: AtomicU64 = AtomicU64::new(12);
 /// Each pool read whole once: one that later reads wrong is counted.
 static SEEN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// Joins on the main thread, those with work queued and a worker free,
-/// workers asked for (in pools 0 and 1, and spilled), joins ended at or past
-/// the mark with and without a wake and under it, the ns of joins, the
-/// longest, pools that read wrong.
+/// workers asked for (in pools 0 and 1, and spilled; under `report`, would
+/// be), pools that read wrong.
 struct Counts {
     joins: AtomicU64,
     could_help: AtomicU64,
     woken: AtomicU64,
     spilled: AtomicU64,
     would_wake: AtomicU64,
-    long_woke: AtomicU64,
-    long_not: AtomicU64,
-    short: AtomicU64,
-    ns: AtomicU64,
-    longest_ns: AtomicU64,
     bad: AtomicU64,
 }
 static C: Counts = Counts {
@@ -130,21 +123,10 @@ static C: Counts = Counts {
     woken: AtomicU64::new(0),
     spilled: AtomicU64::new(0),
     would_wake: AtomicU64::new(0),
-    long_woke: AtomicU64::new(0),
-    long_not: AtomicU64::new(0),
-    short: AtomicU64::new(0),
-    ns: AtomicU64::new(0),
-    longest_ns: AtomicU64::new(0),
     bad: AtomicU64::new(0),
 };
 static START: OnceLock<Instant> = OnceLock::new();
 static NEXT_LINE: AtomicU64 = AtomicU64::new(30);
-
-thread_local! {
-    /// The join this thread is in: its graph, when it began (ns since
-    /// `START`), whether we woke workers for it.
-    static OPEN: Cell<(u64, u64, bool)> = const { Cell::new((0, 0, false)) };
-}
 
 fn mode() -> Mode {
     match MODE.load(Relaxed) {
@@ -155,8 +137,8 @@ fn mode() -> Mode {
     }
 }
 
-fn now_ns() -> u64 {
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+fn now_s() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -303,10 +285,8 @@ unsafe extern "C" fn join_entered(regs: *mut Regs) {
     if left == 0 || nodes == 0 {
         return;
     }
-    let began = now_ns();
     C.joins.fetch_add(1, Relaxed);
     let wakes = std::panic::catch_unwind(|| plan(m)).unwrap_or_default();
-    let mut woke = false;
     if m != Mode::Report {
         // SAFETY: `Job_PoolWakeWorkers`, compared at install; pools read as
         // pools in `plan`.
@@ -315,55 +295,29 @@ unsafe extern "C" fn join_entered(regs: *mut Regs) {
         for &(at, ask) in wakes.iter().filter(|w| w.0 != 0) {
             // SAFETY: as above, on the title's main thread inside its join.
             unsafe { wake(at as u64, ask) };
-            woke = true;
         }
     }
-    let _ = OPEN.try_with(|o| o.set((graph, began, woke)));
+    say();
 }
 
-/// At the join's end (`rcx` the graph).
-unsafe extern "C" fn join_ended(regs: *mut Regs) {
-    // SAFETY: the loader's saved registers.
-    let graph = unsafe { (*regs).rcx };
-    let Ok((open, began, woke)) = OPEN.try_with(Cell::get) else { return };
-    if open == 0 || open != graph {
+/// The counts, every 30 s.
+fn say() {
+    let next = NEXT_LINE.load(Relaxed);
+    let secs = now_s();
+    if secs < next || NEXT_LINE.compare_exchange(next, secs + 30, Relaxed, Relaxed).is_err() {
         return;
     }
-    let _ = OPEN.try_with(|o| o.set((0, 0, false)));
-    let now = now_ns();
-    let ns = now.saturating_sub(began);
-    let long = ns >= MARK_MS.load(Relaxed) * 1_000_000;
-    match (long, woke) {
-        (true, true) => &C.long_woke,
-        (true, false) => &C.long_not,
-        (false, _) => &C.short,
-    }
-    .fetch_add(1, Relaxed);
-    C.ns.fetch_add(ns, Relaxed);
-    C.longest_ns.fetch_max(ns, Relaxed);
-    let next = NEXT_LINE.load(Relaxed);
-    let secs = now / 1_000_000_000;
-    if secs >= next && NEXT_LINE.compare_exchange(next, secs + 30, Relaxed, Relaxed).is_ok() {
-        let take = |a: &AtomicU64| a.swap(0, Relaxed);
-        let joins = take(&C.joins);
-        let total_ns = take(&C.ns);
-        tracing::info!(
-            joins,
-            could_help = take(&C.could_help),
-            woken = take(&C.woken),
-            spilled = take(&C.spilled),
-            would_wake = take(&C.would_wake),
-            long_woke = take(&C.long_woke),
-            long_not_woken = take(&C.long_not),
-            mean_ms = format_args!("{:.2}", total_ns as f64 / 1e6 / joins.max(1) as f64),
-            longest_ms = format_args!("{:.2}", take(&C.longest_ns) as f64 / 1e6),
-            pools_read_wrong = C.bad.load(Relaxed),
-            "join wake, last 30 s: the main thread's task-graph joins, those with work queued and a worker free, \
-             workers woken (and spilled to the next pool; would_wake under report), joins of {} ms or more with and \
-             without a wake, their mean and longest",
-            MARK_MS.load(Relaxed)
-        );
-    }
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    tracing::info!(
+        joins = take(&C.joins),
+        could_help = take(&C.could_help),
+        woken = take(&C.woken),
+        spilled = take(&C.spilled),
+        would_wake = take(&C.would_wake),
+        pools_read_wrong = C.bad.load(Relaxed),
+        "join wake, last 30 s: the main thread's task-graph joins, those with work queued and a worker free, workers \
+         woken (and spilled to the next pool; would_wake under report)"
+    );
 }
 
 /// The places whose bytes differ from the image's, named.
@@ -371,10 +325,8 @@ unsafe extern "C" fn join_ended(regs: *mut Regs) {
 /// # Safety
 /// `base` is the mapped image, which holds every place listed.
 unsafe fn differing(base: usize) -> Vec<&'static str> {
-    let checks: [(&'static str, usize, &[u8]); 9] = [
+    let checks: [(&'static str, usize, &[u8]); 7] = [
         ("TaskGraph_WaitAndReset", WAIT_RESET, &WAIT_RESET_ENTRY),
-        ("the join's end", WAIT_END, &WAIT_END_ENTRY),
-        ("the jump after the join's end", WAIT_END + WAIT_END_ENTRY.len(), &WAIT_END_AFTER),
         ("Job_CreatePoolN", CREATE_POOL, &CREATE_POOL_BYTES),
         ("Job_PoolPop", POOL_POP, &POOL_POP_BYTES),
         ("the queue-empty test", QUEUE_EMPTY, &QUEUE_EMPTY_BYTES),
@@ -415,18 +367,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         tracing::warn!(differ = %differ.join(", "), "join wake: the title's code is not as expected; nothing placed");
         return;
     }
-    if let Some(ms) = std::env::var("LARP_JOIN_WAKE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        MARK_MS.store(ms.clamp(1, 1000), Relaxed);
-    }
     BASE.store(base, Relaxed);
     START.get_or_init(Instant::now);
-    // SAFETY: the bytes compared above; no title thread runs yet. The end
-    // first, so a join is never entered without its end hooked.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_ENTRY, join_ended) } {
-        tracing::warn!("join wake: the join's end not hooked ({e}); nothing placed");
-        return;
-    }
-    // SAFETY: as above.
+    // SAFETY: the bytes compared above, the function's entry; no title
+    // thread runs yet.
     if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_ENTRY, join_entered) } {
         tracing::warn!("join wake: TaskGraph_WaitAndReset not hooked ({e}); nothing placed");
         return;
@@ -434,7 +378,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     MODE.store(m as u32, Relaxed);
     tracing::info!(
         mode = ?m,
-        mark_ms = MARK_MS.load(Relaxed),
         "join wake: on (LARP_JOIN_WAKE; 0 turns it off, report counts only): at the main thread's task-graph joins, \
          sleeping job workers are woken for the work queued in their pools"
     );
