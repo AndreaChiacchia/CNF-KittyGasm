@@ -77,6 +77,10 @@ Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' }
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, output size $($opt['resolution']), stream budget $($opt['stream_budget']), add-ons owned: $(if ($owned.Count) { $owned -join ', ' } else { 'none' })"
 if ($absent.Count) { Write-Host "not in bin\: $($absent -join ', ') (the game runs without; configure.cmd downloads them)" }
 Write-Host "log:  $log"
+# Shader compile workers: larp.exe detects the CPU and runs one per thread (up to 32) on every core.
+# No placement at all here. Set-Item, not $env: =, so the launcher's save, which rewrites every
+# $env:LARP_WORKER_PLACEMENT line from larp's own blob count, leaves this one alone.
+Set-Item -Path Env:LARP_WORKER_PLACEMENT -Value 'off'
 $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
