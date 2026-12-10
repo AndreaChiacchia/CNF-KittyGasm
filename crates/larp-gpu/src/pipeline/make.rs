@@ -2207,8 +2207,8 @@ fn next(worker: usize) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: one for each logical processor the
-/// PC has, or half of them on a PC with 16 GB or less, at the menu and in
-/// play alike ([`default_workers_for`]). A worker is busy for the whole of a
+/// PC has, or half of them on a PC with 16 GB or less, 32 at most, at the
+/// menu and in play alike ([`default_workers_for`]). A worker is busy for the whole of a
 /// compile (the driver's compiler runs on the calling thread), and the
 /// workers stay below the title's threads' priority, so they take only the
 /// time the title leaves; with a warm cache they have nothing to do. On a
@@ -2237,7 +2237,7 @@ fn worker_count() -> (usize, usize) {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.max(2)),
+        Some("max" | "full") => Some(logical.clamp(2, MOST_WORKERS)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
@@ -2288,7 +2288,8 @@ fn total_ram_gib() -> Option<u64> {
 /// Default pipeline compiler worker count: one for each logical processor
 /// on a PC with more than 16 GB, half of them on one with 16 GB or less (or
 /// whose memory is not known), so concurrent D3D12 driver compiles do not
-/// exhaust its memory or thrash the pagefile. At least 2.
+/// exhaust its memory or thrash the pagefile. At least 2, at most
+/// [`MOST_WORKERS`].
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
@@ -2299,8 +2300,13 @@ fn total_ram_gib() -> Option<u64> {
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 15 for 16.)
     let half = !matches!(ram_gib, Some(gb) if gb > 16);
-    if half { logical / 2 } else { logical }.max(2)
+    if half { logical / 2 } else { logical }.clamp(2, MOST_WORKERS)
 }
+
+/// The most pipeline workers by default: well inside the workers a waiting
+/// thread can raise ([`BOOSTABLE`]) and those the compiler guard tells apart
+/// over the run, replacements included ([`MAX_SLOTS`]).
+const MOST_WORKERS: usize = 32;
 
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): the same as in play ([`default_workers_for`]), so
@@ -3686,17 +3692,20 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // More than 16 GB: one for each logical processor, however many.
+        // More than 16 GB: one for each logical processor, 32 at most.
         assert_eq!(default_workers_for(24, Some(31)), 24);
         assert_eq!(default_workers_for(12, Some(31)), 12);
         assert_eq!(default_workers_for(24, Some(17)), 24);
-        assert_eq!(default_workers_for(64, Some(63)), 64);
-        assert_eq!(default_workers_for(128, Some(255)), 128);
+        assert_eq!(default_workers_for(32, Some(63)), 32);
+        assert_eq!(default_workers_for(64, Some(63)), 32);
+        assert_eq!(default_workers_for(128, Some(255)), 32);
+        const { assert!(MOST_WORKERS <= BOOSTABLE && MOST_WORKERS * 2 <= MAX_SLOTS) };
         // 16 GB or less (reported as 15 or 16), or not known: half.
         assert_eq!(default_workers_for(24, Some(15)), 12);
         assert_eq!(default_workers_for(24, Some(16)), 12);
         assert_eq!(default_workers_for(16, Some(7)), 8);
         assert_eq!(default_workers_for(24, None), 12);
+        assert_eq!(default_workers_for(128, Some(15)), 32);
         // Never fewer than 2.
         assert_eq!(default_workers_for(1, Some(31)), 2);
         assert_eq!(default_workers_for(3, Some(15)), 2);
