@@ -310,4 +310,19 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // The next two are from larp-dilih 1.2.3, as carried in dasidk/bandaid 1.0.7; both were
+    // found from frame captures (a community patch), not read from the programs' code. A
+    // `WaveWide` rule is tried first, and the translation goes on as before if it does not
+    // take, so on a host whose waves are 64 lanes nothing changes.
+    //
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
+    // groups of 8 x 8: one console wave a tile). Without a rule the picture had flat 8 x 4-pixel
+    // blocks (one host wave of 32 lanes, half the tile) left unlit, in shadow and in light alike.
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // The one 64-lane program among the ray-traced local shadows' trace passes: one console wave
+    // an 8 x 8 tile, whose ballots, reductions and first-lane reads decide for the tile, and
+    // which writes the tile's word of the per-light grid the light passes read. Without a rule
+    // each 8 x 4 half decided for the tile and the half that wrote last left the other half's
+    // pixels flat (8 x 4 blocks in local lights' shadows, ray-traced local shadows above Low).
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]
