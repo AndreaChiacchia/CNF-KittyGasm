@@ -1,0 +1,39 @@
+name: Tests of the bandaid ports
+
+# Runs only the tests of the files the bandaid ports touch (pager, mips,
+# dstorage). None of them needs a graphics card. Delete this file before
+# merging if main should not run it.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the Rust version; this installs it.
+      - name: Rust toolchain
+        run: rustup show
+
+      # Each step fails if its filter matched no test, and writes cargo's
+      # result line to the run's summary page.
+      - name: larp-gpu tests (pager, mips)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-gpu --lib -- pager:: mips:: 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-gpu (pager, mips): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
+
+      - name: larp-hle tests (dstorage)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-hle --lib -- modules::dstorage:: 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-hle (dstorage): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
