@@ -28,7 +28,7 @@ internal sealed record UpdateCheckResult(
 
 internal static class Updater
 {
-    public const string LauncherVersion = "1.1.0";
+    public const string LauncherVersion = "1.1.1";
     public const string RepoOwner = "hawttawtyprincess";
     public const string RepoName = "CNF-KittyGasm";
 
