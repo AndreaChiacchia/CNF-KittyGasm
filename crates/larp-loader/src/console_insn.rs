@@ -22,6 +22,11 @@
 //!
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
+
+mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -616,7 +621,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), a zeroing loop, a
+/// wait or an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -639,7 +645,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // A jump where a `clzero` faulted: another thread replaced the loop
     // after this one's processor had taken the old instruction. The thread
     // goes on at the same address, into the jump ([`loops`]).
-    if bytes[0] == 0xe9 && (patches() || patches_insertq()) && loops::is_replaced(rip) {
+    if bytes[0] == 0xe9 && patches() && loops::is_replaced(rip) {
         loops::LATE.fetch_add(1, Relaxed);
         return -1;
     }
@@ -711,7 +717,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         },
         None => decoded,
     };
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        // An `insertq` this thread faulted on became a call meanwhile
+        // ([`insertq_thunk`]): the thread goes on at the same address, into it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+    };
     // `monitorx` and `mwaitx` (no prefix) are replaced in the title's code
     // at their first fault by what their emulation below does (a no-op, a
     // pause); the thread then runs the same address again, now the
@@ -724,22 +734,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     {
         return -1;
     }
-    // An `insertq` whose source the next instruction overwrites is replaced
-    // in the title's code at its first fault by a jump to a stub that does
-    // it with SSE4.1 ([`InsertqSite`]); one of another form stays emulated.
-    if let Op::Insertq { .. } = op
-        && patches_insertq()
-        && !loops::is_refused(rip)
-    {
-        let site = insertq_form(bytes.get(..room).unwrap_or(&[]), rip, op, decoded.next);
-        // SAFETY: `rip` is the title's code, the instruction decoded from it.
-        match site.map(|site| unsafe { patch_insertq(rip, &site) }) {
-            Some(Ok(())) => return -1,
-            Some(Err(BUSY)) => {}
-            Some(Err(reason)) => loops::refused(rip, reason),
-            None => loops::refused(rip, 1),
-        }
-    }
+    // An `insertq` with immediates becomes a call to a native thunk in the
+    // title's code at its first fault ([`insertq_thunk`], in [`apply`]),
+    // and is emulated this once.
     // The second loop form, as the first below.
     if let Some(l) = loop2
         && patches()
@@ -879,9 +876,11 @@ mod rate {
             late = super::loops::LATE.load(Relaxed),
             through = super::loops::THROUGH.load(Relaxed),
             waits_replaced = super::WAITS_REPLACED.load(Relaxed),
+            insertqs_native = super::insertq_thunk::native(),
             busiest = busiest(span).trim_end(),
             "console instructions done in software: exceptions a second and MiB zeroed a second since the last line; \
-             zeroing loops replaced in the title's code (LARP_PATCH_CLZERO) and refused"
+             zeroing loops replaced in the title's code (LARP_PATCH_CLZERO) and refused; insertq sites calling a \
+             native thunk (LARP_PATCH_INSERTQ)"
         );
     }
 }
@@ -972,6 +971,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -1271,8 +1274,8 @@ fn patches() -> bool {
     }
 }
 
-/// Reads this file's switch before the title runs (an exception handler
-/// should not be the first to ask the environment), and says it.
+/// Reads this file's switches before the title runs (an exception handler
+/// should not be the first to ask the environment), and says them.
 #[cfg(windows)]
 pub(crate) fn init() {
     if patches() {
@@ -1285,12 +1288,14 @@ pub(crate) fn init() {
     } else {
         tracing::info!("console instructions: zeroing loops are done in software at every fault (LARP_PATCH_CLZERO=0)");
     }
-    if patches_insertq() {
+    if insertq_thunk::configure() {
         tracing::info!(
-            "console instructions: an insertq of whole 16-bit words whose source the next instruction overwrites is \
-             replaced in the title's code at its first fault by a jump to a stub that does it with SSE4.1 \
-             (LARP_PATCH_INSERTQ; =0 off)"
+            "console instructions: each insertq with immediates becomes, in the title's code at its first fault, a \
+             call to a native SSE2 thunk (LARP_PATCH_INSERTQ; =0 off; from larpcity/larp \
+             #5559 and #5616); only a processor without SSE4a gets there"
         );
+    } else {
+        tracing::info!("console instructions: insertq is done in software at every fault (LARP_PATCH_INSERTQ=0)");
     }
     if patches_waits() {
         tracing::info!(
@@ -1933,194 +1938,6 @@ unsafe fn patch_wait(at: u64, old: [u8; 3], new: [u8; 3]) -> bool {
     swapped
 }
 
-// ---- `insertq` replaced in the title's code (`LARP_PATCH_INSERTQ`) ----
-//
-// SSE4a's `insertq` exists only on AMD processors. On the retail build one
-// site (RVA 0x2E7FF1, half-float packing) faults some 2,700-5,200 times a
-// second in play once the zeroing loops are replaced: about 95% of what is
-// left. It is
-//
-// ```text
-//        vcvtps2ph xmm0, xmm0, 3
-// at:    insertq   xmm0, xmm1, 16, 16    ; f2 0f 78 c1 10 10
-//        vmovaps   xmm1, [rsp+0C0h]      ; xmm1 written whole: dead here
-// ```
-//
-// An `insertq` of whole 16-bit words (length and index multiples of 16)
-// whose source register the very next instruction overwrites without
-// reading it can be done with SSE4.1, using the dead source as scratch:
-//
-// ```text
-//        pslldq  src, index/8           ; the field to its place (if index > 0)
-//        pblendw dst, src, words        ; those words from it
-//        movq    dst, dst               ; upper quadword zeroed, as our emulation leaves it
-//        jmp     next
-// ```
-//
-// All three are legacy SSE encodings, so the upper halves of the YMM
-// registers stay as `insertq` leaves them. The 5-byte jump over the
-// instruction's first bytes is written as the zeroing loops' are
-// ([`install`]): one atomic store; a thread that had taken the old
-// instruction faults, finds the jump and goes on into it; no thread can be
-// inside the instruction's bytes. Any other `insertq` stays emulated. Ours.
-
-/// An `insertq` that may be replaced: the registers, the field, where the
-/// next instruction is, and the instruction's first five bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InsertqSite {
-    dst: u8,
-    src: u8,
-    len: u8,
-    index: u8,
-    next: u64,
-    old: [u8; 5],
-}
-
-/// The longest stub for an `insertq`.
-const INSERTQ_STUB_MAX: usize = 6 + 7 + 5 + 5;
-
-/// Whether `insertq` replacement is on: `LARP_PATCH_INSERTQ`, on unless `0` or `off`.
-#[cfg(windows)]
-fn patches_insertq() -> bool {
-    static ON: AtomicU32 = AtomicU32::new(0);
-    match ON.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let off = std::env::var("LARP_PATCH_INSERTQ").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
-            ON.store(if off { 1 } else { 2 }, Relaxed);
-            !off
-        }
-    }
-}
-
-/// The `insertq` at `at` (`op`, `bytes` read from `at`, `next` after it) as a
-/// site that may be replaced, or None: a field not of whole words, the
-/// source the destination, or a next instruction that does not overwrite
-/// the source whole without reading it (or does not lie in `bytes`).
-fn insertq_form(bytes: &[u8], at: u64, op: Op, next: u64) -> Option<InsertqSite> {
-    let Op::Insertq { dst, src, field: Field::Immediate { len, index } } = op else {
-        return None;
-    };
-    let (len, index) = (len & 63, index & 63);
-    if !matches!(len, 16 | 32 | 48) || index % 16 != 0 || len + index > 64 || dst == src || dst > 15 || src > 15 {
-        return None;
-    }
-    let size = usize::try_from(next.checked_sub(at)?).ok()?;
-    if !(5..=15).contains(&size) {
-        return None;
-    }
-    let mut d = Decoder::with_ip(64, bytes.get(size..)?, next, DecoderOptions::NONE);
-    let after = d.decode();
-    if d.last_error() != DecoderError::None {
-        return None;
-    }
-    let moves = matches!(
-        after.code(),
-        Code::Movaps_xmm_xmmm128
-            | Code::Movups_xmm_xmmm128
-            | Code::Movdqa_xmm_xmmm128
-            | Code::Movdqu_xmm_xmmm128
-            | Code::VEX_Vmovaps_xmm_xmmm128
-            | Code::VEX_Vmovups_xmm_xmmm128
-            | Code::VEX_Vmovdqa_xmm_xmmm128
-            | Code::VEX_Vmovdqu_xmm_xmmm128
-            | Code::VEX_Vmovaps_ymm_ymmm256
-            | Code::VEX_Vmovups_ymm_ymmm256
-            | Code::VEX_Vmovdqa_ymm_ymmm256
-            | Code::VEX_Vmovdqu_ymm_ymmm256
-    );
-    let writes_src = after.op_count() == 2
-        && after.op0_kind() == OpKind::Register
-        && after.op0_register().number() == src
-        && (after.op1_kind() == OpKind::Memory
-            || (after.op1_kind() == OpKind::Register && after.op1_register().number() != src));
-    if !moves || !writes_src {
-        return None;
-    }
-    let old = bytes.get(..5)?.try_into().ok()?;
-    Some(InsertqSite { dst: dst as u8, src: src as u8, len, index, next, old })
-}
-
-/// The stub for `site` as it stands at `stub`, and its length.
-fn insertq_stub(site: &InsertqSite, stub: u64) -> Option<([u8; INSERTQ_STUB_MAX], usize)> {
-    let (d, s) = (site.dst, site.src);
-    let mut code = [0u8; INSERTQ_STUB_MAX];
-    let mut n = 0;
-    let mut put = |bytes: &[u8]| {
-        for &b in bytes {
-            if let Some(slot) = code.get_mut(n) {
-                *slot = b;
-            }
-            n += 1;
-        }
-    };
-    let rex = |r: u8, b: u8| 0x40 | (r >> 3) << 2 | (b >> 3);
-    if site.index > 0 {
-        // pslldq src, index/8: 66 [REX.B] 0f 73 /7 ib
-        put(&[0x66]);
-        if s >= 8 {
-            put(&[0x41]);
-        }
-        put(&[0x0f, 0x73, 0xf8 | (s & 7), site.index / 8]);
-    }
-    // pblendw dst, src, words: 66 [REX] 0f 3a 0e /r ib
-    let first = site.index / 16;
-    let words = ((1u16 << (site.len / 16)) - 1) << first;
-    put(&[0x66]);
-    if d >= 8 || s >= 8 {
-        put(&[rex(d, s)]);
-    }
-    put(&[0x0f, 0x3a, 0x0e, 0xc0 | (d & 7) << 3 | (s & 7), words as u8]);
-    // movq dst, dst: f3 [REX] 0f 7e /r
-    put(&[0xf3]);
-    if d >= 8 {
-        put(&[rex(d, d)]);
-    }
-    put(&[0x0f, 0x7e, 0xc0 | (d & 7) << 3 | (d & 7)]);
-    let len = if site.index > 0 { 5 + usize::from(s >= 8) } else { 0 }
-        + 6
-        + usize::from(d >= 8 || s >= 8)
-        + 4
-        + usize::from(d >= 8)
-        + 5;
-    let to = i32::try_from(site.next.wrapping_sub(stub.wrapping_add(len as u64)) as i64).ok()?;
-    put(&[0xe9]);
-    put(&to.to_le_bytes());
-    (n == len && len <= INSERTQ_STUB_MAX).then_some((code, len))
-}
-
-/// Replaces the `insertq` at `at` by a jump to a stub of its own; the
-/// answers as [`patch_loop`]'s.
-///
-/// # Safety
-/// `at` is code of the process, the instruction `site` was read from.
-#[cfg(windows)]
-unsafe fn patch_insertq(at: u64, site: &InsertqSite) -> Result<(), u64> {
-    let narrow = (at & 7) + 5 <= 8;
-    if !narrow && ((at & 15) + 5 > 16 || !std::is_x86_feature_detected!("cmpxchg16b")) {
-        return Err(3);
-    }
-    if !std::is_x86_feature_detected!("sse4.1") {
-        return Err(1);
-    }
-    if !loops::room() {
-        return Err(5);
-    }
-    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
-        return Err(BUSY);
-    }
-    let make = |stub: u64, room: &mut [u8; STUB_ROOM as usize]| {
-        let (code, len) = insertq_stub(site, stub)?;
-        room[..len].copy_from_slice(&code[..len]);
-        Some(len)
-    };
-    // SAFETY: the flag is held; the rest as the caller's.
-    let done = unsafe { install(at, narrow, site.old, &make, "an insertq") };
-    REPLACING.store(false, std::sync::atomic::Ordering::Release);
-    done
-}
-
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -2133,79 +1950,6 @@ mod tests {
                 done => return done,
             }
         }
-    }
-
-    /// The retail site: `insertq xmm0, xmm1, 16, 16`, then `vmovaps xmm1, [rsp+0C0h]`.
-    const INSERTQ_SITE: [u8; 15] = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0xc5, 0xf8, 0x28, 0x8c, 0x24, 0xc0, 0x00, 0x00, 0x00];
-
-    fn insertq_op(bytes: &[u8], at: u64) -> (Op, u64) {
-        let d = classify(bytes, at);
-        (d.op.expect("insertq"), d.next)
-    }
-
-    #[test]
-    fn the_insertq_form_is_recognised() {
-        let at = 0x1_402e_7ff1_u64;
-        let (op, next) = insertq_op(&INSERTQ_SITE, at);
-        let site = insertq_form(&INSERTQ_SITE, at, op, next).expect("site");
-        assert_eq!((site.dst, site.src, site.len, site.index, site.next), (0, 1, 16, 16, at + 6));
-        // The next instruction reads the source: not taken.
-        let mut reads = INSERTQ_SITE;
-        reads[6..10].copy_from_slice(&[0x66, 0x0f, 0xfd, 0xca]); // paddw xmm1, xmm2
-        let (op, next) = insertq_op(&reads, at);
-        assert!(insertq_form(&reads, at, op, next).is_none());
-        // A field of bytes, not words: not taken.
-        let mut bytes8 = INSERTQ_SITE;
-        bytes8[4] = 0x08;
-        let (op, next) = insertq_op(&bytes8, at);
-        assert!(insertq_form(&bytes8, at, op, next).is_none());
-        // The next instruction cut off: not taken.
-        let (op, next) = insertq_op(&INSERTQ_SITE, at);
-        assert!(insertq_form(&INSERTQ_SITE[..10], at, op, next).is_none());
-    }
-
-    /// The site in memory of ours, replaced and run: xmm0 as our emulation
-    /// leaves it (`insertq` of the low quadwords, the upper one zero).
-    #[test]
-    fn an_insertq_in_memory_is_replaced_and_runs() {
-        use std::arch::x86_64::__m128i;
-        let code = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as u64;
-        assert_ne!(code, 0);
-        let at = code + 0x23; // inside an 8-byte word with room: narrow
-        // insertq xmm0, xmm1, 16, 16; movaps xmm1, xmm2; ret
-        let body = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0x0f, 0x28, 0xca, 0xc3];
-        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), at as *mut u8, body.len()) };
-        let (op, next) = insertq_op(&body, at);
-        let site = insertq_form(&body, at, op, next).expect("site");
-        assert_eq!(until_free(|| unsafe { patch_insertq(at, &site) }), Ok(()));
-        assert_eq!(unsafe { *(at as *const u8) }, 0xe9);
-        let (a, b, c) = (0x1111_2222_3333_4444_5555_6666_7777_8888u128, 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0123u128, 7u128);
-        let to = |v: u128| unsafe { std::mem::transmute::<u128, __m128i>(v) };
-        let (r0, r1): (__m128i, __m128i);
-        unsafe {
-            std::arch::asm!(
-                "call {f}",
-                f = in(reg) at,
-                inout("xmm0") to(a) => r0,
-                inout("xmm1") to(b) => r1,
-                in("xmm2") to(c),
-            );
-        }
-        let (r0, r1) = unsafe { (std::mem::transmute::<__m128i, u128>(r0), std::mem::transmute::<__m128i, u128>(r1)) };
-        let want = u128::from(insertq(a as u64, b as u64, 16, 16));
-        assert_eq!(r0, want);
-        assert_eq!(r1, c);
-        // A stub for high registers and a nonzero field decodes as meant.
-        let high = InsertqSite { dst: 9, src: 12, len: 32, index: 16, next: 0x1_4000_0006, old: [0; 5] };
-        let (stub, len) = insertq_stub(&high, 0x1_4100_0000).unwrap();
-        let all: Vec<_> = Decoder::with_ip(64, &stub[..len], 0x1_4100_0000, DecoderOptions::NONE).into_iter().collect();
-        let names: Vec<_> = all.iter().map(|i| i.mnemonic()).collect();
-        use iced_x86::Mnemonic;
-        assert_eq!(names, [Mnemonic::Pslldq, Mnemonic::Pblendw, Mnemonic::Movq, Mnemonic::Jmp]);
-        assert_eq!((all[0].op0_register(), all[0].immediate8()), (Register::XMM12, 2));
-        assert_eq!((all[1].op0_register(), all[1].op1_register(), all[1].immediate8()), (Register::XMM9, Register::XMM12, 0b0110));
-        assert_eq!((all[2].op0_register(), all[2].op1_register()), (Register::XMM9, Register::XMM9));
-        assert_eq!(all[3].near_branch_target(), 0x1_4000_0006);
     }
 
     /// The four second-form loops of the retail memset, as the image has
