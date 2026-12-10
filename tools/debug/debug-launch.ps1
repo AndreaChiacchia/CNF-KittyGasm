@@ -125,7 +125,7 @@ if ($cold -and $files.Count) {
     Write-Host ''
     Write-Host 'A cold run makes the driver compile every pipeline again (minutes of shader preparation).'
     Write-Host "The files are kept in logs\debug\amd-cache-aside-$stamp\; moving them back makes the cache warm again."
-    if ((Read-Host 'Move them aside now? Type YES') -cne 'YES') { throw 'not moved; nothing started' }
+    if ((Read-Host 'Move them aside now? Type yes') -notmatch '^\s*yes\s*$') { throw 'not moved; nothing started' }
     $aside = Join-Path $debugLogs "amd-cache-aside-$stamp"
     New-Item -ItemType Directory -Force $aside | Out-Null
     $files | Move-Item -Destination $aside
