@@ -19,7 +19,7 @@ jobs:
         run: rustup show
 
       - name: larp-gpu tests (pager, mips)
-        run: cargo test -p larp-gpu --lib -- pager:: mips::
+        run: 'cargo test -p larp-gpu --lib -- pager:: mips::'
 
       - name: larp-hle tests (dstorage)
-        run: cargo test -p larp-hle --lib -- modules::dstorage::
+        run: 'cargo test -p larp-hle --lib -- modules::dstorage::'
