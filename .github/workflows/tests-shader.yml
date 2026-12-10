@@ -1,0 +1,41 @@
+name: Tests of the kill form port (#3027)
+
+# Runs the tests of the LARP_KILLS_GO_ON port (larpcity/larp#3535). The first
+# step must find tests and pass; the second runs every larp-shader library test
+# and only reports, since some may need a graphics card the runner lacks.
+# Delete this file before merging if main should not run it.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the Rust version; this installs it.
+      - name: Rust toolchain
+        run: rustup show
+
+      # Fails if the filter matched no test; writes cargo's result line to
+      # the run's summary page.
+      - name: LARP_NO_LIVE_QUADS / LARP_KILLS_GO_ON tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-shader --lib -- no_live_quads_tests 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-shader (no_live_quads_tests): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
+
+      - name: All larp-shader library tests (informational)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-shader --lib 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt || echo "no result line")
+          echo "larp-shader (all library tests): $line" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* FAILED$|^failures:' out.txt >> "$GITHUB_STEP_SUMMARY" || true

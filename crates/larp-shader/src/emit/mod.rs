@@ -559,40 +559,71 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 ///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
-/// alpha-tested surface can differ.
+/// alpha-tested surface can differ. Where this takes programs by default, they are translated
+/// in a third form instead, which has neither fault, unless `LARP_KILLS_GO_ON` is turned off
+/// ([`kills_go_on`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: every such program on an AMD host under Windows, none on another
     /// (nor under Wine, [`live_quads_host`]).
     ByHost,
-    /// `0`, `off`, `none`.
+    /// `0`, `off`, `none`, `false`, `no`.
     None,
-    /// `1`, `on`, `all`.
+    /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
     All,
-    /// A list of program hashes (16 hex digits each, by commas), in order.
+    /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
 }
 
+/// The words for every program and for none, as `LARP_NO_LIVE_QUADS` takes them (case aside).
+const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+#[cfg(test)]
 fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
-    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
-    match v.as_str() {
-        "" => NoLiveQuads::ByHost,
-        "0" | "off" | "none" => NoLiveQuads::None,
-        "1" | "on" | "all" => NoLiveQuads::All,
-        list => {
-            let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
-            let named: Option<Vec<u64>> = list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
-            match named {
-                Some(mut named) if !named.is_empty() => {
-                    named.sort_unstable();
-                    named.dedup();
-                    NoLiveQuads::Named(named)
-                }
-                // One name that is no hash: as not set, so an AMD host keeps its default.
-                _ => NoLiveQuads::ByHost,
-            }
+    read_no_live_quads(value).0
+}
+
+/// [`NoLiveQuads`] of a `LARP_NO_LIVE_QUADS` value, and the entries of a list that are no
+/// program hash and no word for every program, as written (for the log, [`no_live_quads_unread`]).
+fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (NoLiveQuads::ByHost, Vec::new());
+    }
+    if NO_LIVE_QUADS_NONE.contains(&word.as_str()) {
+        return (NoLiveQuads::None, Vec::new());
+    }
+    if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
+        return (NoLiveQuads::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if NO_LIVE_QUADS_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
         }
     }
+    let asked = if all {
+        // Every program: the hashes beside it name some of them.
+        NoLiveQuads::All
+    } else if named.is_empty() || !unread.is_empty() {
+        // An entry that is no hash: as not set, so an AMD host keeps its default.
+        NoLiveQuads::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        NoLiveQuads::Named(named)
+    };
+    (asked, unread)
 }
 
 impl NoLiveQuads {
@@ -620,9 +651,19 @@ impl NoLiveQuads {
     }
 }
 
+fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
 fn no_live_quads() -> &'static NoLiveQuads {
-    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+    &no_live_quads_read().0
+}
+
+/// The entries of `LARP_NO_LIVE_QUADS` that were not read (no program hash, no word for every
+/// program), as written: for the log, which this crate does not write.
+pub fn no_live_quads_unread() -> &'static [String] {
+    &no_live_quads_read().1
 }
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
@@ -630,6 +671,59 @@ fn no_live_quads() -> &'static NoLiveQuads {
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
+}
+
+/// `LARP_KILLS_GO_ON`: of the pixel programs `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]),
+/// those that are translated with every lane going on past the kill, the killed ones until
+/// the export ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at
+/// the kill. Read as `LARP_NO_LIVE_QUADS` is (`0`, `all`, a list of program hashes) and with
+/// its default: every such program on an AMD card under Windows. On another host it takes
+/// none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from before
+/// this form: the switch to set where the form removes the device.
+///
+/// A third form beside the two of [`NoLiveQuads`]: as the first, a lane that goes on past a
+/// kill has its quad partners, so a sample past the kill has its derivatives (with the lanes
+/// leaving at the kill, the form an AMD host takes, it has not: the level of detail of a
+/// texture sampled past a kill is undefined in the pixels beside a killed one, which shows as
+/// coarse blocks around alpha-tested foliage); as the second, no lane reads the live bits of
+/// its quad (`isHelperLane`, four `QuadReadLaneAt`) and none leaves at the kill: the two
+/// things the first form does where the AMD Windows driver removed the device (#353).
+fn kills_go_on() -> &'static NoLiveQuads {
+    &kills_go_on_read().0
+}
+
+fn kills_go_on_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+/// Whether `asked` (`LARP_KILLS_GO_ON`) takes the pixel program `hash`: only on the host
+/// [`NoLiveQuads::ByHost`] takes programs on (`host`: [`live_quads_host`], an AMD card under
+/// Windows), where unset it takes every one. The form stands in for the one that host cannot
+/// run and is tested there alone; another host runs the first form and keeps it, whatever
+/// the switch says.
+fn kills_go_on_takes(asked: &NoLiveQuads, host: bool, hash: u64) -> bool {
+    host && asked.takes(host, hash)
+}
+
+/// The entries of `LARP_KILLS_GO_ON` that were not read (no program hash, no word for every
+/// program), as written: for the log, which this crate does not write.
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+/// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
+/// log, as [`no_live_quads_key`]: `all` (an AMD card's default included), a list of hashes,
+/// or nothing (`0`, or a host it is not for: [`kills_go_on_elsewhere`]), so the keys of the
+/// hosts and runs it changes nothing for stay as they were.
+pub fn kills_go_on_key() -> Option<String> {
+    live_quads_host().then(|| kills_go_on().key(true)).flatten()
+}
+
+/// `LARP_KILLS_GO_ON` as set on a host that does not take it (no AMD card under Windows):
+/// for the log, so that a switch that changes nothing there says so.
+pub fn kills_go_on_elsewhere() -> Option<String> {
+    (!live_quads_host()).then(|| kills_go_on().key(false)).flatten()
 }
 
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
@@ -651,17 +745,41 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
 }
 
+/// [`translate`] with every lane of a pixel program going on past its kills, whatever the
+/// switches say: the form `LARP_KILLS_GO_ON` picks, for tools and tests.
+pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    FELL_BACK.with(|f| f.set(None));
+    lower::with_kills_going_on(|| translate_structured(&c, &native, &p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on. One
+/// `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]) is translated without the first form being
+/// tried: with every lane going on past the kill if `LARP_KILLS_GO_ON` takes it too
+/// ([`kills_go_on`], an AMD card's default), else with the killed lanes leaving at the kill.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let hash = by_hash::hash(c);
+    if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
+        if kills_go_on_takes(kills_go_on(), live_quads_host(), hash) {
+            // Every lane goes on past the kills; a program that does not translate so leaves
+            // at them, as one that does not translate in the first form does.
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -1446,10 +1564,65 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads};
+    use super::{NoLiveQuads, kills_go_on_takes, parse_no_live_quads, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    /// `LARP_KILLS_GO_ON` is read as `LARP_NO_LIVE_QUADS` is and has its default: unset, it
+    /// takes every program on an AMD host under Windows, and the cache keys `all` there. `0`
+    /// and its other words take none and are in no key, so a run with them is translated as
+    /// before the form. A list takes the programs it names.
+    #[test]
+    fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
+        for unset in [None, Some(""), Some("  ")] {
+            let (asked, unread) = read_no_live_quads(unset);
+            assert_eq!(asked, NoLiveQuads::ByHost, "{unset:?}");
+            assert!(unread.is_empty(), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, A) && kills_go_on_takes(&asked, true, B), "{unset:?}");
+            assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
+        }
+        for off in ["0", "off", " NONE ", "false", "no"] {
+            let (asked, unread) = read_no_live_quads(Some(off));
+            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
+            assert!(unread.is_empty(), "{off:?}");
+            for host in [false, true] {
+                assert!(!kills_go_on_takes(&asked, host, A) && !kills_go_on_takes(&asked, host, B), "{off:?} host={host}");
+                assert_eq!(asked.key(host), None, "{off:?} host={host}");
+            }
+        }
+        let (asked, _) = read_no_live_quads(Some("0xC10E7D95D8266D2A"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![A]));
+        assert!(kills_go_on_takes(&asked, true, A) && !kills_go_on_takes(&asked, true, B));
+    }
+
+    /// `LARP_KILLS_GO_ON` is for the host `LARP_NO_LIVE_QUADS` takes programs on by default
+    /// (an AMD card under Windows): on another host it takes no program, unset and `all`
+    /// included, so the translations of that host are the ones it has without the form.
+    #[test]
+    fn kills_go_on_takes_programs_on_an_amd_host_only() {
+        for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
+            let (asked, _) = read_no_live_quads(value);
+            assert!(kills_go_on_takes(&asked, true, A), "{value:?}");
+            assert!(!kills_go_on_takes(&asked, false, A) && !kills_go_on_takes(&asked, false, B), "{value:?}");
+        }
+    }
+
+    /// A value of `LARP_KILLS_GO_ON` with an entry that is no hash (a mistyped `off` too) is
+    /// read as unset, so an AMD host keeps the form, and the entry is named as written for
+    /// the log: the mistake is not passed over in silence.
+    #[test]
+    fn kills_go_on_names_the_entries_it_did_not_read() {
+        for (value, entry) in [("of", "of"), ("c10e7d95d8266d2a, XYZ", "XYZ"), ("c10e7d95", "c10e7d95")] {
+            let (asked, unread) = read_no_live_quads(Some(value));
+            assert_eq!(asked, NoLiveQuads::ByHost, "{value:?}");
+            assert_eq!(unread, [entry], "{value:?}");
+            assert!(kills_go_on_takes(&asked, true, A) && !kills_go_on_takes(&asked, false, A), "{value:?}");
+        }
+        let (asked, unread) = read_no_live_quads(Some("all,Junk"));
+        assert_eq!(asked, NoLiveQuads::All);
+        assert_eq!(unread, ["Junk"]);
+    }
 
     #[test]
     fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
@@ -1463,12 +1636,12 @@ mod no_live_quads_tests {
 
     #[test]
     fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
-        for off in ["0", "off", "none", " OFF "] {
+        for off in ["0", "off", "none", " OFF ", "false", "No"] {
             let asked = parse_no_live_quads(Some(off));
             assert_eq!(asked, NoLiveQuads::None, "{off:?}");
             assert!(!asked.takes(true, A) && !asked.takes(false, A));
         }
-        for all in ["1", "on", "all", "All"] {
+        for all in ["1", "on", "all", "All", "true", " YES "] {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
             assert!(asked.takes(true, A) && asked.takes(false, A));
@@ -1487,9 +1660,41 @@ mod no_live_quads_tests {
 
     #[test]
     fn a_value_that_is_no_list_of_hashes_is_as_unset() {
-        for bad in ["yes", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ","] {
+        for bad in ["maybe", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ",", "0,c10e7d95d8266d2a"] {
             assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn hashes_may_be_written_with_0x() {
+        let asked = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 0X43FC2AF1F70920F1"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        assert_eq!(parse_no_live_quads(Some("0XC10E7D95D8266D2A")), NoLiveQuads::Named(vec![A]));
+        // Still 16 digits after the prefix.
+        assert_eq!(parse_no_live_quads(Some("0xc10e7d95")), NoLiveQuads::ByHost);
+        assert_eq!(parse_no_live_quads(Some("0x0c10e7d95d8266d2a")), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn all_in_a_list_takes_every_program() {
+        for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B));
+        }
+    }
+
+    #[test]
+    fn the_entries_not_read_are_named_as_written() {
+        let read = |value: &str| read_no_live_quads(Some(value)).1;
+        assert_eq!(read("c10e7d95d8266d2a, XYZ ,c10e7d95"), ["XYZ", "c10e7d95"]);
+        assert_eq!(read("all,Junk"), ["Junk"]);
+        assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
+        // A word, a list of hashes or nothing leaves nothing unread.
+        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
+            assert!(read(read_all).is_empty(), "{read_all:?}");
+        }
+        assert!(read_no_live_quads(None).1.is_empty());
     }
 
     /// The cache's key holds the switch only where it takes a program, and one spelling of
@@ -1506,10 +1711,13 @@ mod no_live_quads_tests {
         assert_eq!(key(None, true).as_deref(), Some("all"));
         assert_eq!(key(Some("ALL"), false), key(None, true));
         assert_eq!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(Some("yes"), false), key(None, true));
+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
         // A list is keyed by its programs, however it is written.
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
         assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
+        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
         assert_ne!(list, key(Some("all"), true));
         assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
         // What is keyed takes programs, and what is not keyed takes none.
