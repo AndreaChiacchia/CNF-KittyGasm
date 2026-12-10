@@ -859,7 +859,7 @@ mod tests {
             larp_shader::emit::set_host_max_wave(64);
         }
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
-        let (stored, _) = ListedShaders::new(&bytes);
+        let stored = ListedShaders::new(&bytes);
         let [mut programs, mut kills, mut went_on, mut differ, mut failed, mut left_failed] = [0usize; 6];
         let [mut on_bytes, mut left_bytes] = [0usize; 2];
         let mut why: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -873,7 +873,7 @@ mod tests {
             match translate_going_on_past_kills(container) {
                 Ok(on) => {
                     let [quads, all] = live_quads_lowered();
-                    assert_eq!(quads, 0, "{short:016x}: a kill still asks its quad");
+                    assert_eq!(quads, 0, "{short}: a kill still asks its quad");
                     went_on += all as usize;
                     match translate_leaving_at_kills(container) {
                         Ok(left) => {
@@ -926,9 +926,9 @@ mod tests {
             larp_shader::emit::set_host_max_wave(64);
         }
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
-        let (stored, _) = ListedShaders::new(&bytes);
-        let mut programs: Vec<(u64, &[u8])> =
-            stored.0.iter().map(|(short, (_, container, _))| (*short, *container)).collect();
+        let stored = ListedShaders::new(&bytes);
+        let mut programs: Vec<(&str, &[u8])> =
+            stored.0.iter().map(|(short, (_, container, _))| (short.as_str(), *container)).collect();
         programs.sort_unstable_by_key(|(short, _)| *short);
         let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
         let translated: Vec<(blake3::Hash, bool)> = std::thread::scope(|s| {
@@ -950,7 +950,7 @@ mod tests {
         let mut digest = blake3::Hasher::new();
         let mut failed = 0usize;
         for ((short, _), (hash, ok)) in programs.iter().zip(&translated) {
-            digest.update(&short.to_le_bytes());
+            digest.update(short.as_bytes());
             digest.update(&[u8::from(*ok)]);
             digest.update(hash.as_bytes());
             failed += usize::from(!ok);
