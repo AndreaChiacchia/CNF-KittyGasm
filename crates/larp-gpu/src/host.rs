@@ -1891,7 +1891,57 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
          the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
         busy
     );
+    card_clock_summary(frames, ms, [idle, behind, stood, both, graphics, compute]);
     Some(busy)
+}
+
+/// The card's clock per frame, averaged over 30 s, at info level (the line
+/// above is debug, which a release build does not log): where the card's
+/// idle time comes from, which says whether a slow stretch waits on the
+/// card, on our submitting thread or on the title.
+fn card_clock_summary(frames: f64, ms: f64, each: [f64; 6]) {
+    struct Window {
+        began: std::time::Instant,
+        frames: f64,
+        ms: f64,
+        sums: [f64; 6],
+        slowest_ms: f64,
+    }
+    static WINDOW: std::sync::Mutex<Option<Window>> = std::sync::Mutex::new(None);
+    if frames <= 0.0 {
+        return;
+    }
+    let Ok(mut window) = WINDOW.lock() else { return };
+    let w = window.get_or_insert_with(|| Window {
+        began: std::time::Instant::now(),
+        frames: 0.0,
+        ms: 0.0,
+        sums: [0.0; 6],
+        slowest_ms: 0.0,
+    });
+    w.frames += frames;
+    w.ms += ms * frames;
+    for (sum, value) in w.sums.iter_mut().zip(each) {
+        *sum += value * frames;
+    }
+    w.slowest_ms = w.slowest_ms.max(ms);
+    if w.began.elapsed().as_secs() < 30 {
+        return;
+    }
+    let n = w.frames;
+    let frame = w.ms / n;
+    let [idle, behind, stood, both, graphics, compute] = w.sums.map(|v| v / n);
+    tracing::info!(
+        "the card's clock, last 30 s, per frame of {frame:.1} ms (the slowest 5 s stretch {:.1} ms): the card idle \
+         {idle:.1} ms ({:.0}% busy); of that idle, {behind:.1} ms while our submitting thread was working (the card \
+         waiting on us) and {:.1} ms while the title had not submitted (waiting on the title); our submitting thread \
+         stood waiting for the card {stood:.1} ms; both queues busy at once {both:.1} ms; a queue standing at a wait \
+         for the other: graphics {graphics:.1} ms, compute {compute:.1} ms",
+        w.slowest_ms,
+        if frame > 0.0 { (100.0 * (1.0 - idle / frame)).clamp(0.0, 100.0) } else { 0.0 },
+        (idle - behind).max(0.0),
+    );
+    *window = None;
 }
 
 /// The line after the frame line, indented as its continuation: the
