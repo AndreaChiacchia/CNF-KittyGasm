@@ -49,8 +49,41 @@ fn main() {
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        icon();
     }
     replacements();
+}
+
+/// Compiles `res/larp.rc` (the program icon) with the Windows Kits' rc.exe
+/// and links the `.res` into the program. Without rc.exe the build goes on
+/// with no icon, and says so.
+fn icon() {
+    let res = Path::new(env!("CARGO_MANIFEST_DIR")).join("res");
+    let script = res.join("larp.rc");
+    println!("cargo:rerun-if-changed={}", script.display());
+    println!("cargo:rerun-if-changed={}", res.join("larp.ico").display());
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|version| version.path().join("x64").join("rc.exe"))
+        .filter(|exe| exe.is_file())
+        .collect();
+    found.sort();
+    let Some(rc) = found.pop() else {
+        println!("cargo:warning=rc.exe not found in the Windows Kits: larp.exe is built without its icon");
+        return;
+    };
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("larp.res");
+    let run = Command::new(&rc)
+        .args(["/nologo", "/fo"])
+        .arg(&out)
+        .arg(&script)
+        .output()
+        .unwrap_or_else(|e| panic!("{} did not start: {e}", rc.display()));
+    assert!(run.status.success(), "rc.exe {}:\n{}", script.display(), String::from_utf8_lossy(&run.stdout));
+    println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
 /// A replacement's stage names and dxc's target profiles.
