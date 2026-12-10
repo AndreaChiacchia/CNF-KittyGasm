@@ -586,3 +586,12 @@ fn queue_budget_applies_backpressure_and_allows_single_oversized_entry() {
     assert!(acquired.load(Ordering::Acquire));
     assert_eq!(*budget.used.lock().unwrap(), 0);
 }
+
+#[test]
+fn the_driver_cache_is_cold_from_150_ms_a_pipeline() {
+    // Warm: 10 ms or so a graphics pipeline from its blob; cold: about a second.
+    assert!(!driver_cold_for(Duration::from_millis(10)));
+    assert!(!driver_cold_for(Duration::from_millis(149)));
+    assert!(driver_cold_for(Duration::from_millis(150)));
+    assert!(driver_cold_for(Duration::from_millis(1000)));
+}
