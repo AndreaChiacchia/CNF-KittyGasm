@@ -1781,7 +1781,141 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+// ---------------------------------------------------------------- bandaid: LARP_INFLATE
+//
+// In a heavy scene the storage threads took about 47 ms of processor a frame, 57 % of it in zlib_rs's streaming
+// inflate. A request's zlib stream is inflated whole into a buffer of known size, which is the case libdeflate's
+// whole-buffer decompressor is made for. `LARP_INFLATE=libdeflate` (off by default: zlib_rs, as before) inflates with
+// libdeflate 1.27 (`larp_deflate`, built from its sources, its fast paths chosen at run time), one decompressor a
+// thread; `check` inflates with both, gives zlib_rs's bytes, and compares the results exactly (DEFLATE is exact: any
+// difference is an error, said). The same answers as before: the stream must end within the buffer (it may be
+// shorter); anything else is invalid data. Every 5 s a line says the MB inflated a second, the ms a second and the
+// MB/s of each path.
+
+/// `LARP_INFLATE`: 0 zlib_rs, 1 libdeflate, 2 check; read once.
+fn inflate_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("LARP_INFLATE").as_deref().map(str::trim) {
+            Ok("libdeflate") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        if m != 0 {
+            tracing::info!(mode = if m == 1 { "libdeflate" } else { "check" }, "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE)");
+        }
+        m
+    })
+}
+
+/// By path (zlib_rs, libdeflate): streams, bytes out, nanoseconds; the check's streams compared and differing.
+static INFLATED: [[std::sync::atomic::AtomicU64; 3]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+static INFLATE_CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn inflate_timed(path: usize, f: impl FnOnce() -> Result<usize, HRESULT>) -> Result<usize, HRESULT> {
+    let began = std::time::Instant::now();
+    let r = f();
+    let c = &INFLATED[path];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(*r.as_ref().unwrap_or(&0) as u64, Ordering::Relaxed);
+    c[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    r
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let r = match inflate_mode() {
+        0 => return inflate_zlib(source, out),
+        1 => inflate_timed(1, || inflate_libdeflate_into(source, out)),
+        _ => {
+            let r = inflate_timed(0, || inflate_zlib(source, out));
+            thread_local! {
+                static OTHER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            OTHER.with_borrow_mut(|other| {
+                other.clear();
+                other.resize(out.len(), 0);
+                let s = inflate_timed(1, || inflate_libdeflate_into(source, other));
+                INFLATE_CHECKED[0].fetch_add(1, Ordering::Relaxed);
+                let same = match (&r, &s) {
+                    (Ok(n), Ok(m)) => n == m && out[..*n] == other[..*m],
+                    (Err(_), Err(_)) => true,
+                    _ => false,
+                };
+                if !same && INFLATE_CHECKED[1].fetch_add(1, Ordering::Relaxed) < 8 {
+                    let first = match (&r, &s) {
+                        (Ok(n), Ok(m)) => out[..*n.min(m)].iter().zip(&other[..*n.min(m)]).position(|(a, b)| a != b),
+                        _ => None,
+                    };
+                    tracing::error!(
+                        source = source.len(),
+                        room = out.len(),
+                        zlib_rs = ?r,
+                        libdeflate = ?s,
+                        first_difference = ?first,
+                        "dstorage (LARP_INFLATE=check): libdeflate and zlib_rs inflate a stream differently (the first 8 said)"
+                    );
+                }
+            });
+            r
+        }
+    };
+    inflate_report();
+    r
+}
+
+/// libdeflate, one decompressor a thread: as [`inflate_zlib`] answers.
+fn inflate_libdeflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        let Some(d) = d.as_mut() else {
+            tracing::debug!("dstorage: libdeflate: no decompressor");
+            return Err(INVALID_DATA);
+        };
+        d.zlib(source, out).map_err(|e| {
+            tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        })
+    })
+}
+
+/// Every 5 s, with `LARP_INFLATE` set: each path's MB a second, ms a second, MB/s, and the check's counts.
+fn inflate_report() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.try_lock() else { return };
+    let now = std::time::Instant::now();
+    let then = *last.get_or_insert(now);
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 5.0 {
+        return;
+    }
+    *last = Some(now);
+    let c: [[f64; 3]; 2] = std::array::from_fn(|p| std::array::from_fn(|k| INFLATED[p][k].swap(0, Ordering::Relaxed) as f64));
+    let line = |p: usize| {
+        let [n, bytes, ns] = c[p];
+        format!(
+            "{:.0} streams, {:.1} MB a second, {:.1} ms a second, {:.0} MB/s",
+            n / secs,
+            bytes / 1e6 / secs,
+            ns / 1e6 / secs,
+            if ns > 0.0 { bytes / 1e6 / (ns / 1e9) } else { 0.0 }
+        )
+    };
+    tracing::info!(
+        "bandaid inflate (LARP_INFLATE): zlib_rs {}; libdeflate {}; compared since the start {}, differing {}",
+        line(0),
+        line(1),
+        INFLATE_CHECKED[0].load(Ordering::Relaxed),
+        INFLATE_CHECKED[1].load(Ordering::Relaxed),
+    );
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
