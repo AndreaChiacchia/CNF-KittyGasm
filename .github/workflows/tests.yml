@@ -2,7 +2,8 @@ name: Tests of the ported fixes
 
 # Runs the tests of the code the ports touch: the bandaid CPU ports (pager,
 # mips, dstorage), the AMD kill form (larpcity/larp#3535) and the thick 3D
-# texture layout (larpcity/larp#5305). None needs a graphics card. Each step
+# texture layout (larpcity/larp#5305) and the fog tile bounds
+# (larpcity/larp#2998). None needs a graphics card. Each step
 # fails if its filter matched no test, and writes cargo's result line to the
 # run's summary page.
 
@@ -54,4 +55,13 @@ jobs:
           cargo test -p larp-formats --lib -- texture:: 2>&1 | tee out.txt
           line=$(grep '^test result:' out.txt)
           echo "larp-formats (texture::): $line" >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" | grep -qv ' 0 passed'
+
+      - name: larp-shader fog tile bounds test (larpcity/larp#2998)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p larp-shader --test fog_tile_bounds 2>&1 | tee out.txt
+          line=$(grep '^test result:' out.txt)
+          echo "larp-shader (fog_tile_bounds): $line" >> "$GITHUB_STEP_SUMMARY"
           echo "$line" | grep -qv ' 0 passed'
