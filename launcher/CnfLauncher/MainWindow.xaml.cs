@@ -1040,7 +1040,7 @@ public partial class MainWindow : Window
             {
                 CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
                 RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
                 Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
                 DisplayWidth = 2560, DisplayHeight = 1440, DisplayRefreshHz = 144, DisplayScalePercent = 100
             }, false),
@@ -1048,7 +1048,8 @@ public partial class MainWindow : Window
             {
                 CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
                 RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = false, Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
+                Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
                 DisplayWidth = 3840, DisplayHeight = 2160, DisplayRefreshHz = 60, DisplayScalePercent = 150
             }, false),
             ("4K Monitor + RTX 4060 (8GB) + 6-core CPU @ 4K 60Hz", new HardwareProfile
@@ -1062,7 +1063,7 @@ public partial class MainWindow : Window
             {
                 CpuName = "Intel(R) Core(TM) Ultra 7 270K Plus", PhysicalCores = 24, LogicalCores = 24, PCores = 8, ECores = 16,
                 RamGiB = 32, GpuName = "AMD Radeon RX 9070 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 9070 XT"),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 9070 XT"),
                 Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 9070 XT", 16),
                 DisplayWidth = 3440, DisplayHeight = 1440, DisplayRefreshHz = 165, DisplayScalePercent = 100
             }, false),
@@ -1083,7 +1084,7 @@ public partial class MainWindow : Window
             {
                 CpuName = cpu, PhysicalCores = cores, LogicalCores = threads, RamGiB = ramGiB,
                 GpuName = gpu, Vendor = vendor, VramGiB = vramGiB,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(vendor, gpu),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(vendor, gpu),
                 Tier = HardwareAdvisor.ClassifyGpuTier(vendor, gpu, vramGiB),
                 DisplayWidth = w, DisplayHeight = h, DisplayRefreshHz = hz, DisplayScalePercent = 100
             }, false);
