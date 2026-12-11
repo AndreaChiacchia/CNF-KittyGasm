@@ -644,6 +644,9 @@ public partial class MainWindow : Window
             text = SetPsEnv(text, "LARP_DSTORAGE_PRIORITY", dsPrio);
             text = SetPsEnv(text, "LARP_ANTILAG2", SelectedTag(AntiLagBox) == "1" ? "1" : "0");
             text = SetPsEnv(text, "LARP_XESS_FG", XessMultiplier());
+            // Past 2x off Intel's cards Intel's own checks are patched in memory (LARP_XESS_UNLOCK): only then.
+            var xessUnlock = XessMultiplier() is "3" or "4" && _hardware?.Vendor != GpuVendor.Intel;
+            text = SetPsEnv(text, "LARP_XESS_UNLOCK", xessUnlock ? "1" : "0");
             // While the pipeline cache is cold, let the compile workers use every core; once it is warm,
             // keep them on the E-cores of hybrid Intel CPUs so the P-cores stay free for the game.
             text = SetPsEnv(text, "LARP_WORKER_PLACEMENT", IsPipelineCacheCold(out _) ? "off" : "on");

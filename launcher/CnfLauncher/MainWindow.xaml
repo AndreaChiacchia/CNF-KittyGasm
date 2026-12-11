@@ -295,8 +295,8 @@
                                                 <ComboBoxItem Tag="off" Content="Off (Native Frames)"/>
                                                 <ComboBoxItem Tag="fsr2x" Content="AMD FSR 2x Frame Gen"/>
                                                 <ComboBoxItem Tag="xess2x" Content="Intel XeSS 2x Frame Gen"/>
-                                                <ComboBoxItem Tag="xess3x" Content="Intel XeSS 3x Frame Gen (Intel Arc)"/>
-                                                <ComboBoxItem Tag="xess4x" Content="Intel XeSS 4x Frame Gen (Intel Arc)"/>
+                                                <ComboBoxItem Tag="xess3x" Content="Intel XeSS 3x Frame Gen (unlocked off Intel Arc)"/>
+                                                <ComboBoxItem Tag="xess4x" Content="Intel XeSS 4x Frame Gen (unlocked off Intel Arc)"/>
                                             </ComboBox>
                                         </StackPanel>
 

@@ -38,6 +38,9 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 # libxell.dll go in bin\xess; cards other than Intel's get 2x.
 $env:LARP_XESS_PATH = Join-Path $bin 'xess'
 $env:LARP_XESS_FG = '0'
+# 3x and 4x on cards other than Intel's: Intel's checks patched in memory, unsupported by Intel (the launcher
+# sets it for those choices only).
+$env:LARP_XESS_UNLOCK = '0'
 $env:LARP_ANTILAG2 = '0'
 $env:LARP_DSTORAGE_PRIORITY = '-1'
 $env:LARP_DSTORAGE_WORKERS = 'auto'
