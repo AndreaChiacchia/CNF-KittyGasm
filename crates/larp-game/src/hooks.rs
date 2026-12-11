@@ -1402,6 +1402,12 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The jump to where the title turns the last frame's camera towards this one when the turn between them is
+    /// above a rate (about 330 degrees a second) times the frame's time. The motion vectors come from that clamped
+    /// camera, so a fast turn gave the upscaler and frame generation vectors far too short (ghosting, characters
+    /// breaking up). Made nops, so fast turns keep their whole motion (`apps/larp` `hooks.rs` `turn_limit`).
+    /// Re-implemented from larpcity/larp #3362.
+    pub turn_limit: Option<Load>,
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     /// Story-driven season cycle and stale weather lock/hold fix
@@ -2190,6 +2196,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h made nops: fast turns keep their whole motion vectors.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     aim_vignette: Some(AimVignette {
         guards: [
             // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming's block.
@@ -2387,5 +2395,19 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+    /// The turn limit is one `ja rel32` made nops of its length: the slow turn's way, nothing else moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 has the turn limit");
+        assert_eq!(l.rva, 0x87_52D4);
     }
 }

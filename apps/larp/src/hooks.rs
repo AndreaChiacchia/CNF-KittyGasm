@@ -2691,6 +2691,29 @@ extern "C" fn first_person_select() {
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call
 /// before the title runs.
+/// Takes away the title's limit on how far the camera turns between two frames, which left the motion vectors of
+/// fast turns far too short for the upscaler and frame generation (larpcity/larp #3362; `LARP_TURN_LIMIT=1` keeps
+/// the limit). Called before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is kept (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet; the bytes
+    // are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not taken away: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
