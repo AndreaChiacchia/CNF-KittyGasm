@@ -1,4 +1,4 @@
-CNF-KittyGasm v1.1.1 - FULL package (first install)
+CNF-KittyGasm v1.1.2 - FULL package (first install)
 
 No game files are included. You need your own legally owned copy of the game.
 
@@ -10,10 +10,15 @@ No game files are included. You need your own legally owned copy of the game.
    AMD's files are not installed yet, the launcher says so and offers "Get AMD FSR"
    (about 87 MB, AMD's signed files from AMD's own GitHub, checked before use).
    Pressing Play asks too. Without them the game uses its own upscaler.
-5. NVIDIA RTX only: run configure.cmd once. It downloads NVIDIA DLSS / Streamline from
+5. Intel XeSS frame generation (any GPU): pick an Intel XeSS mode under Frame Generation.
+   If Intel's files are not installed yet, the launcher offers "Get Intel XeSS" (about
+   23 MB, from Intel's own GitHub, checked before use). 3x and 4x are marked Test: on
+   cards other than Intel Arc they patch Intel's frame count checks in memory, which
+   Intel does not support.
+6. NVIDIA RTX only: run configure.cmd once. It downloads NVIDIA DLSS / Streamline from
    NVIDIA's own GitHub repositories and sets the driver's shader heap. (It can also
    fetch AMD FSR, the same files the launcher offers.)
-6. Press Play in the launcher. The first launch builds the shader cache and takes a while.
+7. Press Play in the launcher. The first launch builds the shader cache and takes a while.
 
 Updating later: use the Update button in the launcher, or extract the
 CNF-KittyGasm-vX.Y.Z-update.zip into this CNF-Larp folder.
