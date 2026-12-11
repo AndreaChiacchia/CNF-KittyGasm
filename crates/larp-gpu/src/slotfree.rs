@@ -56,7 +56,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -89,6 +89,11 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+/// Lock-free mirror of `!QUEUE.entries.is_empty()` (changed under its lock) so
+/// [`send`], called once a submission, skips locking `QUEUE` when idle
+/// (from upstream #1576).
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -168,9 +173,12 @@ pub fn defer(slot: u64) {
         q.entries.push_back(Waiting { slot, frame, stamp: 0 });
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         if push == 0 {
+            HAS_WAITING.store(true, Release);
             return;
         }
-        drain_locked(&mut q, frame)
+        let out = drain_locked(&mut q, frame);
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        out
     };
     finish_send(push, ready, over);
 }
@@ -181,16 +189,21 @@ pub fn defer(slot: u64) {
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
-    if push == 0 {
+    if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
     let (ready, over) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
             return;
         }
         let frame = crate::frame::current();
-        drain_locked(&mut q, frame)
+        let out = drain_locked(&mut q, frame);
+        if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
+        }
+        out
     };
     finish_send(push, ready, over);
 }

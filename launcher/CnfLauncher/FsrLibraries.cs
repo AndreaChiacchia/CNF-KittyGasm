@@ -49,51 +49,6 @@ internal static class FsrLibraries
     /// then renamed into place, so an interrupted or wrong download never leaves a file the game would load.
     /// Reports overall progress in percent of the bytes to fetch.
     /// </summary>
-    internal static async Task DownloadMissingAsync(string cnfRoot, IProgress<int> percent, CancellationToken ct = default)
-    {
-        var dir = Folder(cnfRoot);
-        Directory.CreateDirectory(dir);
-        var todo = Files.Where(f => Missing(cnfRoot).Contains(f.Name)).ToList();
-        long total = todo.Sum(f => f.Size), done = 0;
-
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"CNF-KittyGasm-Launcher/{Updater.LauncherVersion}");
-
-        foreach (var f in todo)
-        {
-            var final = Path.Combine(dir, f.Name);
-            var part = final + ".part";
-            try
-            {
-                using (var resp = await http.GetAsync($"{BaseUrl}/{f.Name}", HttpCompletionOption.ResponseHeadersRead, ct))
-                {
-                    resp.EnsureSuccessStatusCode();
-                    await using var input = await resp.Content.ReadAsStreamAsync(ct);
-                    await using var output = File.Create(part);
-                    var buffer = new byte[81920];
-                    int n, last = -1;
-                    while ((n = await input.ReadAsync(buffer, ct)) > 0)
-                    {
-                        await output.WriteAsync(buffer.AsMemory(0, n), ct);
-                        done += n;
-                        var pct = total > 0 ? (int)Math.Clamp(done * 100 / total, 0, 99) : 0;
-                        if (pct != last) { last = pct; percent.Report(pct); }
-                    }
-                }
-
-                string actual;
-                await using (var fs = File.OpenRead(part))
-                    actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct));
-                if (!actual.Equals(f.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException(
-                        $"{f.Name} is not the file expected (SHA-256 {actual.ToLowerInvariant()}, expected {f.Sha256}).");
-                File.Move(part, final, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(part)) File.Delete(part);
-            }
-        }
-        percent.Report(100);
-    }
+    internal static Task DownloadMissingAsync(string cnfRoot, IProgress<int> percent, CancellationToken ct = default)
+        => VerifiedDownload.FetchAsync(BaseUrl, Files.Where(f => Missing(cnfRoot).Contains(f.Name)).ToList(), Folder(cnfRoot), percent, ct);
 }

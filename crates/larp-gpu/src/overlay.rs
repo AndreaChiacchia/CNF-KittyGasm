@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+mod painted;
+pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -217,6 +219,11 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Shows in the corner, from the next present on, the picture `painter` paints.
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -1210,7 +1217,8 @@ mod copy {
                 let f = p.footprint.Footprint;
                 let (x, y) = match p.place {
                     Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-                    Place::Corner => (p.inset, p.inset),
+                    // (The corner the user picked, `LARP_PANEL_CORNER`.)
+                    Place::Corner => super::panels::place((f.Width, f.Height), (width, height), p.inset),
                     Place::Top => ((width - f.Width) / 2, p.inset),
                 };
                 let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1241,7 +1249,11 @@ mod copy {
             }
             for p in blends {
                 let f = p.footprint.Footprint;
-                let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+                let at = match p.place {
+                    // A painted panel in the corner (the small performance panel).
+                    Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+                    _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+                };
                 if super::blend::draw(host, list, back, format, (width, height), &p.buffer, f.RowPitch, at, (f.Width, f.Height)) {
                     buffers.push(p.buffer.clone());
                 }

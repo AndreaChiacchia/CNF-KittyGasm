@@ -37,20 +37,108 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
+/// Subsystem sources included per-program via [`emit::rules_for`] rather than
+/// hashing them into every shader's global key (`emit/rayquery.rs` and
+/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
+/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
+/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
+pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
+pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
+pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
+pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
+pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
+pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): the
-/// BLAKE3 (hex) of every source file of the crate but the data files of
-/// the rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
-/// tables read by the code of `emit::by_hash` and `emit::sites`: each
-/// translation is kept by what of them applies to its program instead,
-/// [`emit::rules_for`]), each as its tokens without comments, doc comments
-/// and `#[cfg(test)]` items (`build.rs`, `src_hash.rs`). A rebuild that
-/// changed no token of the code keeps them (the fork larp-amd, 4436f8f1);
-/// a change to comments, documentation or tests alone does too.
+/// BLAKE3 (hex) of the core sources [`sources`] names, each as its tokens
+/// without comments, doc comments and `#[cfg(test)]` items (`build.rs`,
+/// `src_hash.rs`, which read the list from [`sources`] itself). A rebuild
+/// that changed no token of that code keeps them (the fork larp-amd,
+/// 4436f8f1); a change to comments, documentation or tests alone does too
+/// (KittyGasm). The rules' data files and the scoped subsystems
+/// ([`scoped_sources`]) are keyed per program instead ([`emit::rules_for`],
+/// upstream v1.3.0), the auxiliary and test files ([`aux_sources`]) not at all.
 pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 
 /// How many files [`SOURCES`] is the digest of.
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
+
+/// The translator's core sources, by which translations kept on disk tell
+/// whether this translator made them (`larp-gpu` `shader_cache`): a
+/// rebuild that changed no file here keeps them (the fork larp-amd,
+/// 4436f8f1).
+///
+/// Excluded here (all verified in `tests/sources.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+///   keyed per program via [`emit::rules_for`].
+/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
+///   program inside [`emit::rules_for`].
+/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
+///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+pub fn sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("emit/lower.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("emit/mod.rs"),
+        include_str!("emit/postfx.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("spill.rs"),
+        include_str!("structure.rs"),
+    ]
+}
+
+/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
+/// rather than globally in [`sources`].
+pub fn scoped_sources() -> &'static [&'static str] {
+    &[
+        SCOPED_ALIKE,
+        SCOPED_OWN_BITS,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
+        SCOPED_PAIRS,
+        SCOPED_INTERSECT,
+        SCOPED_PERM,
+        SCOPED_COUNTED,
+    ]
+}
+
+/// Crate source files outside shader translation (`emit::translate` /
+/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
+/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
+pub fn aux_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/validator.rs"),
+    ]
+}
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with. The screen effect options
@@ -63,6 +151,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
@@ -80,30 +169,38 @@ mod src_hash;
 mod src_hash_tests {
     use super::src_hash::{canonical, digest};
 
-    /// The files build.rs keys on, in its order: sorted in each folder,
-    /// folders where they sort, without the rules' data files.
-    fn keyed(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let mut entries: Vec<_> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).collect();
-        entries.sort();
-        for path in entries {
-            let rel = path.strip_prefix(root).unwrap().to_path_buf();
-            let name = rel.to_string_lossy().replace('\\', "/");
-            if path.is_dir() {
-                if name != "src/emit/by_hash" {
-                    keyed(root, &rel, out);
-                }
-            } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" {
-                out.push(rel);
-            }
+    /// The files build.rs keys on, in its order: those [`super::sources`] includes, read from
+    /// this file as build.rs reads them.
+    fn keyed(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        let start = lib.find("pub fn sources()").unwrap();
+        let body = &lib[start..];
+        let end = body.find("\n}").unwrap();
+        body[..end]
+            .split("include_str!(\"")
+            .skip(1)
+            .map(|rest| std::path::Path::new("src").join(&rest[..rest.find('"').unwrap()]))
+            .collect()
+    }
+
+    /// The core list is what `sources()` returns, file for file.
+    #[test]
+    fn the_keyed_files_are_the_core_sources() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = keyed(root);
+        assert_eq!(files.len(), super::sources().len());
+        for (file, text) in files.iter().zip(super::sources()) {
+            let on_disk = std::fs::read_to_string(root.join(file)).unwrap();
+            assert_eq!(on_disk.replace("\r\n", "\n"), text.replace("\r\n", "\n"), "{}", file.display());
         }
     }
 
     #[test]
     fn the_key_is_the_digest_of_the_sources_as_they_are() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files = Vec::new();
-        keyed(root, std::path::Path::new("src"), &mut files);
+        let files = keyed(root);
         assert!(files.iter().any(|f| f.ends_with("emit/lower.rs")));
+        assert!(files.iter().any(|f| f.ends_with("emit/postfx.rs")));
         assert!(!files.iter().any(|f| f.to_string_lossy().replace('\\', "/").contains("emit/by_hash/")));
         assert_eq!(digest(root, &files).unwrap(), super::SOURCES);
     }
@@ -152,13 +249,12 @@ mod src_hash_tests {
     #[test]
     fn every_keyed_file_parses() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files = Vec::new();
-        keyed(root, std::path::Path::new("src"), &mut files);
+        let files = keyed(root);
         for file in &files {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             assert!(canonical(&text).is_ok(), "{} does not parse", file.display());
         }
-        assert!(files.len() > 30, "{} files", files.len());
+        assert!(files.len() > 20, "{} files", files.len());
         assert_eq!(super::SOURCES.len(), 64);
         assert_eq!(super::SOURCE_FILES.parse::<usize>().unwrap(), files.len());
     }

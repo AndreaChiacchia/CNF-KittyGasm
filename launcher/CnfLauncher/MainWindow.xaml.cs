@@ -119,6 +119,40 @@ public partial class MainWindow : Window
                     });
                     break;
                 }
+                if (args[i] == "--test-shader-cache")
+                {
+                    // Builds a throwaway cache in a temp folder, measures it, clears it the way the Cache button does
+                    // (with a leftover aside folder of an earlier cut-short clear), and reports to <file>. The install's
+                    // own cache is not touched.
+                    verifyUi = true;
+                    var outPath = args[i + 1];
+                    var sb = new StringBuilder();
+                    var temp = Path.Combine(Path.GetTempPath(), "cnf-shader-cache-test-" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        var dir = Path.Combine(temp, "cache", "shaders");
+                        for (var d = 0; d < 3; d++)
+                        {
+                            var sub = Directory.CreateDirectory(Path.Combine(dir, $"{d:x2}"));
+                            for (var f = 0; f < 4; f++) File.WriteAllBytes(Path.Combine(sub.FullName, new string((char)('a' + f), 62)), new byte[100]);
+                        }
+                        var leftover = Directory.CreateDirectory(Path.Combine(temp, "cache", "shaders-clearing-20000101000000", "00"));
+                        File.WriteAllBytes(Path.Combine(leftover.FullName, "x"), new byte[50]);
+                        File.SetAttributes(Path.Combine(dir, "00", new string('a', 62)), FileAttributes.ReadOnly);
+                        var (files, bytes) = ShaderCache.Measure(dir);
+                        sb.AppendLine($"measured={files} files {bytes} bytes");
+                        var (removed, freed) = ShaderCache.Clear(dir);
+                        sb.AppendLine($"cleared={removed} files {freed} bytes");
+                        var left = Directory.EnumerateFileSystemEntries(Path.Combine(temp, "cache")).Select(Path.GetFileName);
+                        sb.AppendLine("left_in_cache=" + string.Join(",", left));
+                        sb.AppendLine((files == 12 && bytes == 1200 && removed == 13 && freed == 1250 && !left.Any()) ? "result=ok" : "result=FAILED");
+                    }
+                    catch (Exception ex) { sb.AppendLine("result=FAILED " + ex.Message); }
+                    finally { try { Directory.Delete(temp, recursive: true); } catch { } }
+                    File.WriteAllText(outPath, sb.ToString());
+                    Close();
+                    break;
+                }
                 if (args[i] == "--test-hw")
                 {
                     verifyUi = true;
@@ -253,6 +287,9 @@ public partial class MainWindow : Window
 
             var fg = Get(s, "frame_generation", "off").ToLowerInvariant();
             SelectTag(FrameGenBox, fg == "2x" ? "fsr2x" : "off", "off");
+            // Intel XeSS frame generation is a launch.ps1 setting (LARP_XESS_FG): its swap chain is made at the start.
+            var xessFg = ReadPsEnv(launchText, "LARP_XESS_FG") ?? "0";
+            if (xessFg is "2" or "3" or "4") SelectTag(FrameGenBox, "xess" + xessFg + "x", "off");
             UpdateFrameGenEnabled();
 
             var exp = Get(s, "exposure", "default");
@@ -442,6 +479,14 @@ public partial class MainWindow : Window
 
     private bool _fsrDownloading;
 
+    /// <summary>The Intel XeSS frame generation multiplier picked ("2" to "4"), or "0" when it is not.</summary>
+    private string XessMultiplier()
+    {
+        if (UpscalerBox == null || FrameGenBox == null) return "0";
+        if (SelectedTag(UpscalerBox).StartsWith("off:", StringComparison.OrdinalIgnoreCase)) return "0";
+        return SelectedTag(FrameGenBox) switch { "xess2x" => "2", "xess3x" => "3", "xess4x" => "4", _ => "0" };
+    }
+
     /// <summary>Whether the picked settings use AMD FSR (an FSR 4 upscaler mode or FSR frame generation).</summary>
     private bool FsrWanted()
     {
@@ -458,9 +503,18 @@ public partial class MainWindow : Window
         // (Not over a crash message: the Bug hint after a crash stays readable.)
         var show = _fsrDownloading
             || (!_running && _lastCrashExitCode == null && FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0);
-        FsrNotice.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        StatusText.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
-        if (show && !_fsrDownloading)
+        // Intel XeSS frame generation picked without Intel's files: said the same way, with Intel's download.
+        var xessMissing = !show && XessWantedAndMissing();
+        FsrNotice.Visibility = show || xessMissing ? Visibility.Visible : Visibility.Collapsed;
+        StatusText.Visibility = show || xessMissing ? Visibility.Collapsed : Visibility.Visible;
+        if (xessMissing && !_fsrDownloading)
+        {
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+            FsrNoticeText.Text = "⚠ Intel XeSS isn't installed — no frame generation until it is.";
+            FsrDownloadButton.Content = $"⬇ Get Intel XeSS ({XessLibraries.DownloadSize})";
+            FsrDownloadButton.IsEnabled = true;
+        }
+        else if (show && !_fsrDownloading)
         {
             FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
             FsrNoticeText.Text = "⚠ AMD FSR isn't installed — the game will use its own upscaler.";
@@ -469,7 +523,56 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void FsrDownloadButton_Click(object sender, RoutedEventArgs e) => await DownloadFsrAsync();
+    private async void FsrDownloadButton_Click(object sender, RoutedEventArgs e)
+    {
+        // One notice for both: AMD's files first when they are wanted and missing, then Intel's.
+        if (FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0) await DownloadFsrAsync();
+        else if (XessWantedAndMissing()) await DownloadXessAsync();
+    }
+
+    /// <summary>Whether Intel XeSS frame generation is picked and its files are not in bin\xess.</summary>
+    private bool XessWantedAndMissing()
+        => !_running && _lastCrashExitCode == null && XessMultiplier() != "0" && XessLibraries.Missing(CnfRoot).Count > 0;
+
+    /// <summary>Downloads Intel's XeSS frame generation files into bin\xess. True once both are there and verified.</summary>
+    private async Task<bool> DownloadXessAsync()
+    {
+        if (_fsrDownloading) return false;
+        _fsrDownloading = true;
+        PlayButton.IsEnabled = false;
+        FsrDownloadButton.IsEnabled = false;
+        FsrNotice.Visibility = Visibility.Visible;
+        StatusText.Visibility = Visibility.Collapsed;
+        FsrNoticeText.Foreground = (Brush)FindResource("TextMuted");
+        FsrNoticeText.Text = "Downloading Intel XeSS from Intel's GitHub… 0%";
+        try
+        {
+            var progress = new Progress<int>(p => FsrNoticeText.Text = $"Downloading Intel XeSS from Intel's GitHub… {p}%");
+            await XessLibraries.DownloadMissingAsync(CnfRoot, progress);
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = "✓ Intel XeSS installed (SDK 3.0.2 frame generation) — checked against Intel's files.";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            FsrNotice.Visibility = Visibility.Visible;
+            StatusText.Visibility = Visibility.Collapsed;
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            FsrNoticeText.Text = "✕ Intel XeSS download failed: " + ex.Message.Split('\n')[0];
+            FsrDownloadButton.Content = "↻ Try again";
+            FsrDownloadButton.IsEnabled = true;
+            return false;
+        }
+        finally
+        {
+            _fsrDownloading = false;
+            if (!_running) RefreshGameStatus();
+        }
+    }
 
     /// <summary>Downloads AMD's FSR files into bin\fsr. True once all of them are there and verified.</summary>
     private async Task<bool> DownloadFsrAsync()
@@ -540,6 +643,10 @@ public partial class MainWindow : Window
             text = SetPsEnv(text, "LARP_DSTORAGE_WORKERS", dsWorkers);
             text = SetPsEnv(text, "LARP_DSTORAGE_PRIORITY", dsPrio);
             text = SetPsEnv(text, "LARP_ANTILAG2", SelectedTag(AntiLagBox) == "1" ? "1" : "0");
+            text = SetPsEnv(text, "LARP_XESS_FG", XessMultiplier());
+            // Past 2x off Intel's cards Intel's own checks are patched in memory (LARP_XESS_UNLOCK): only then.
+            var xessUnlock = XessMultiplier() is "3" or "4" && _hardware?.Vendor != GpuVendor.Intel;
+            text = SetPsEnv(text, "LARP_XESS_UNLOCK", xessUnlock ? "1" : "0");
             // While the pipeline cache is cold, let the compile workers use every core; once it is warm,
             // keep them on the E-cores of hybrid Intel CPUs so the P-cores stay free for the game.
             text = SetPsEnv(text, "LARP_WORKER_PLACEMENT", IsPipelineCacheCold(out _) ? "off" : "on");
@@ -673,6 +780,7 @@ public partial class MainWindow : Window
 
         _running = true;
         _lastCrashExitCode = null;
+        QuitButton.ToolTip = "Close the game";
         PlayButton.IsEnabled = false;
         UpdateButton.IsEnabled = false;
         BugButton.IsEnabled = false;
@@ -756,6 +864,8 @@ public partial class MainWindow : Window
         finally
         {
             _running = false;
+            QuitButton.ToolTip = "Quit the launcher";
+            QuitButton.IsEnabled = true;
             _lastCrashExitCode = crashCode;
             PlayButton.Content = "▶   Play GTA VI";
             LoadFromDisk();
@@ -930,7 +1040,7 @@ public partial class MainWindow : Window
             {
                 CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
                 RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
                 Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
                 DisplayWidth = 2560, DisplayHeight = 1440, DisplayRefreshHz = 144, DisplayScalePercent = 100
             }, false),
@@ -938,7 +1048,8 @@ public partial class MainWindow : Window
             {
                 CpuName = "13th Gen Intel(R) Core(TM) i5-13600K", PhysicalCores = 14, LogicalCores = 20, PCores = 6, ECores = 8,
                 RamGiB = 32, GpuName = "AMD Radeon RX 6900 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = false, Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 6900 XT"),
+                Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 6900 XT", 16),
                 DisplayWidth = 3840, DisplayHeight = 2160, DisplayRefreshHz = 60, DisplayScalePercent = 150
             }, false),
             ("4K Monitor + RTX 4060 (8GB) + 6-core CPU @ 4K 60Hz", new HardwareProfile
@@ -952,7 +1063,7 @@ public partial class MainWindow : Window
             {
                 CpuName = "Intel(R) Core(TM) Ultra 7 270K Plus", PhysicalCores = 24, LogicalCores = 24, PCores = 8, ECores = 16,
                 RamGiB = 32, GpuName = "AMD Radeon RX 9070 XT", Vendor = GpuVendor.Amd, VramGiB = 16,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(GpuVendor.Amd, "AMD Radeon RX 9070 XT"),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(GpuVendor.Amd, "AMD Radeon RX 9070 XT"),
                 Tier = HardwareAdvisor.ClassifyGpuTier(GpuVendor.Amd, "AMD Radeon RX 9070 XT", 16),
                 DisplayWidth = 3440, DisplayHeight = 1440, DisplayRefreshHz = 165, DisplayScalePercent = 100
             }, false),
@@ -973,7 +1084,7 @@ public partial class MainWindow : Window
             {
                 CpuName = cpu, PhysicalCores = cores, LogicalCores = threads, RamGiB = ramGiB,
                 GpuName = gpu, Vendor = vendor, VramGiB = vramGiB,
-                SupportsFsr4 = HardwareAdvisor.IsAmdRdna4(vendor, gpu),
+                SupportsFsr4 = HardwareAdvisor.AmdRunsFsr4(vendor, gpu),
                 Tier = HardwareAdvisor.ClassifyGpuTier(vendor, gpu, vramGiB),
                 DisplayWidth = w, DisplayHeight = h, DisplayRefreshHz = hz, DisplayScalePercent = 100
             }, false);
@@ -1048,6 +1159,67 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool _clearingCache;
+
+    /// <summary>
+    /// Troubleshooting: removes the whole translated-shader cache after saying its size and what clearing costs.
+    /// Refused while the game runs. Old builds' translations need no button: larp removes them itself.
+    /// </summary>
+    private async void ClearCacheButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_clearingCache || _updating) return;
+        if (_running || ShaderCache.GameRunning())
+        {
+            MessageBox.Show("Close the game first: the shader cache is in use while it runs.",
+                "CNF-KittyGasm — Shader cache", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dir = ShaderCache.Dir(CnfRoot);
+        _clearingCache = true;
+        ClearCacheButton.IsEnabled = false;
+        StatusText.Foreground = (Brush)FindResource("TextMuted");
+        StatusText.Text = "Measuring the shader cache…";
+        try
+        {
+            var (files, bytes) = await Task.Run(() => ShaderCache.Measure(dir));
+            if (files == 0)
+            {
+                StatusText.Text = "The shader cache is empty.";
+                return;
+            }
+            var answer = MessageBox.Show(
+                $"The shader cache holds {files:N0} files ({ShaderCache.Size(bytes)}).\n\n" +
+                "Clearing it is for troubleshooting, e.g. graphics glitches or crashes that started after a driver update. " +
+                "Translations from older versions are already removed automatically a few minutes into each session.\n\n" +
+                "The next start translates every shader again: about 8 minutes at the menu, using every CPU core.\n\n" +
+                "Clear the shader cache now?",
+                "CNF-KittyGasm — Shader cache", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+            {
+                StatusText.Text = $"Shader cache kept ({files:N0} files, {ShaderCache.Size(bytes)}).";
+                return;
+            }
+            PlayButton.IsEnabled = false;
+            var progress = new Progress<long>(n => StatusText.Text = $"Clearing the shader cache… {n:N0} of {files:N0} files");
+            var (removed, freed) = await Task.Run(() => ShaderCache.Clear(dir, progress));
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = removed >= files
+                ? $"✓ Shader cache cleared ({ShaderCache.Size(freed)} freed). The next start rebuilds shaders (about 8 minutes)."
+                : $"✓ Shader cache cleared: {removed:N0} of {files:N0} files ({ShaderCache.Size(freed)}); the rest were in use.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            StatusText.Text = "✕ Could not clear the shader cache: " + ex.Message.Split('\n')[0];
+        }
+        finally
+        {
+            _clearingCache = false;
+            ClearCacheButton.IsEnabled = true;
+            if (!_running) RefreshGameStatus();
+        }
+    }
+
     private void OpenLog_Click(object sender, RoutedEventArgs e)
     {
         var target = File.Exists(PlayLog) ? PlayLog : Path.Combine(CnfRoot, "logs");
@@ -1089,7 +1261,7 @@ public partial class MainWindow : Window
             UpdateButton.IsEnabled = false;
             if (!silent)
             {
-                UpdateButton.Content = "Checking…";
+                UpdateButton.Content = "…";
                 StatusText.Foreground = (Brush)FindResource("TextMuted");
                 StatusText.Text = "Checking GitHub for the latest CNF-KittyGasm release…";
             }
@@ -1100,7 +1272,7 @@ public partial class MainWindow : Window
                 _availableUpdate = null;
                 UpdateBadge.Visibility = Visibility.Collapsed;
                 UpdateButton.Style = (Style)FindResource("SecondaryButton");
-                UpdateButton.Content = "↻ Update";
+                UpdateButton.Content = "↻";
                 UpdateButton.ToolTip = $"Last check failed ({result.Error}). Click to retry.";
                 if (!silent)
                 {
@@ -1129,7 +1301,7 @@ public partial class MainWindow : Window
                 var currentVer = Updater.FormatVersion(result.CurrentVersion);
                 UpdateBadge.Visibility = Visibility.Collapsed;
                 UpdateButton.Style = (Style)FindResource("SecondaryButton");
-                UpdateButton.Content = "↻ Update";
+                UpdateButton.Content = "↻";
                 UpdateButton.ToolTip = $"Up to date ({currentVer}). Click to check GitHub again.";
                 if (!silent)
                 {
@@ -1193,7 +1365,7 @@ public partial class MainWindow : Window
         _updating = true;
         PlayButton.IsEnabled = false;
         UpdateButton.IsEnabled = false;
-        UpdateButton.Content = "Updating…";
+        UpdateButton.Content = "…";
 
         try
         {
@@ -1228,6 +1400,53 @@ public partial class MainWindow : Window
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// The bottom ✕: closes the game while it runs (the launcher comes back as it does after any game), else quits
+    /// the launcher. The game is asked to close as its window's ✕ would; one still running 20 s later is ended.
+    /// </summary>
+    private async void QuitButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_running)
+        {
+            Close();
+            return;
+        }
+        var answer = MessageBox.Show(this, "Close GTA VI? Progress since the last save is lost.",
+            "CNF-KittyGasm", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+        if (answer != MessageBoxResult.OK) return;
+        QuitButton.IsEnabled = false;
+        StatusText.Foreground = (Brush)FindResource("TextMuted");
+        StatusText.Text = "Closing the game…";
+        var games = GameProcesses();
+        foreach (var p in games)
+        {
+            try { p.CloseMainWindow(); } catch { }
+        }
+        var until = DateTime.Now.AddSeconds(20);
+        while (DateTime.Now < until && games.Any(p => { try { return !p.HasExited; } catch { return false; } }))
+            await Task.Delay(500);
+        foreach (var p in games)
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            p.Dispose();
+        }
+    }
+
+    /// <summary>The running larp.exe processes of this install (bin\larp.exe here, not another copy's).</summary>
+    private List<Process> GameProcesses()
+    {
+        var ours = Path.GetFullPath(Path.Combine(CnfRoot, "bin", "larp.exe"));
+        var found = new List<Process>();
+        foreach (var p in Process.GetProcessesByName("larp"))
+        {
+            string? path = null;
+            try { path = p.MainModule?.FileName; } catch { }
+            if (path != null && string.Equals(Path.GetFullPath(path), ours, StringComparison.OrdinalIgnoreCase)) found.Add(p);
+            else p.Dispose();
+        }
+        return found;
+    }
 
     // --- Helpers ---
 

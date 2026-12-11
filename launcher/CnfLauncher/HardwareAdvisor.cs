@@ -170,7 +170,7 @@ internal static class HardwareAdvisor
         var (gpuName, vendor, vramGiB, hasHybrid) = DetectBestGpu();
         var (dispW, dispH, dispHz, dispScale) = DetectPrimaryDisplay();
 
-        var supportsFsr4 = IsAmdRdna4(vendor, gpuName);
+        var supportsFsr4 = AmdRunsFsr4(vendor, gpuName);
         var tier = ClassifyGpuTier(vendor, gpuName, vramGiB);
 
         return new HardwareProfile
@@ -360,12 +360,19 @@ internal static class HardwareAdvisor
         return null;
     }
 
-    internal static bool IsAmdRdna4(GpuVendor vendor, string gpuName)
+    /// <summary>
+    /// Whether AMD's FSR runtime the launcher downloads (FSR Upscaling 4.1.2, FSR SDK 2.4.0) runs FSR 4 on this GPU,
+    /// as AMD's SDK release notes list it: RX 9000 and Radeon AI PRO (RDNA 4), RX 7000 (RDNA 3, since 4.1.1) and RX 6000
+    /// (RDNA 2, since 4.1.2), and the Ryzen AI processors' Radeon graphics (Strix Halo 8040S/8050S/8060S, Strix Point
+    /// 880M/890M). Others run FSR 3.1 from the same files.
+    /// </summary>
+    internal static bool AmdRunsFsr4(GpuVendor vendor, string gpuName)
     {
         if (vendor != GpuVendor.Amd) return false;
         var n = PlainGpuName(gpuName);
-        return Regex.IsMatch(n, @"\bRX\s*90\d\d\b", RegexOptions.IgnoreCase)
-            || Regex.IsMatch(n, @"\bRadeon\s+AI\s+PRO\s+R9\d\d\d\b", RegexOptions.IgnoreCase);
+        return Regex.IsMatch(n, @"\bRX\s*(6\d\d\d|7\d\d\d|90\d\d)\b", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(n, @"\bRadeon\s+AI\s+PRO\s+R9\d\d\d\b", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(n, @"\bRadeon\s+(80[456]0S|8[89]0M)\b", RegexOptions.IgnoreCase);
     }
 
     /// <summary>

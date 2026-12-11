@@ -167,6 +167,7 @@ fn wanted() -> bool {
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::presents()
 }
 
 /// The driver's interface, or why there is none; looked for at the first

@@ -329,24 +329,45 @@ enum Io {
 }
 
 impl Io {
-    fn chosen() -> Io {
-        static CHOSEN: OnceLock<Io> = OnceLock::new();
-        *CHOSEN.get_or_init(|| {
+    /// `LARP_DSTORAGE_IO` as asked: `None` when unset (or not one of the four), where each
+    /// file is read as its drive suits ([`Io::for_drive`]).
+    fn asked() -> Option<Io> {
+        static ASKED: OnceLock<Option<Io>> = OnceLock::new();
+        *ASKED.get_or_init(|| {
             let io = match std::env::var("LARP_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
-                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
-                Ok(v) if v.eq_ignore_ascii_case("direct") => Io::Direct,
-                _ => Io::One,
+                Ok(v) if v.eq_ignore_ascii_case("one") => Some(Io::One),
+                Ok(v) if v.eq_ignore_ascii_case("handles") => Some(Io::Handles),
+                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Some(Io::Overlapped),
+                Ok(v) if v.eq_ignore_ascii_case("direct") => Some(Io::Direct),
+                _ => None,
             };
-            tracing::info!(?io, "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct)");
+            tracing::info!(
+                ?io,
+                "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct; unset: \
+                 handles on a drive that does not seek, one otherwise)"
+            );
             io
         })
+    }
+
+    /// How a file is read: as asked, else (unset) a handle for each worker on a drive known
+    /// not to seek (`seeks`: `Some(false)`), the title's one handle on a drive that seeks or
+    /// one the host can't tell. Upstream #3951 (Dr.Jumbled) measured side-by-side reads on
+    /// NVMe at 0.54 -> 0.12 ms a request and Submit-to-completion p99 329 -> 89 ms; a
+    /// spinning disk would pay for the seeks instead.
+    fn for_drive(asked: Option<Io>, seeks: Option<bool>) -> Io {
+        asked.unwrap_or(if seeks == Some(false) { Io::Handles } else { Io::One })
     }
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
-        File::with_io(file, id, Io::chosen())
+        let asked = Io::asked();
+        // (The drive is asked only where the switch leaves it to the drive.)
+        let seeks = if asked.is_none() { seek_penalty(&file) } else { None };
+        let io = Io::for_drive(asked, seeks);
+        tracing::debug!(?io, seek_penalty = ?seeks, "dstorage: a file is read");
+        File::with_io(file, id, io)
     }
 
     fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
@@ -457,6 +478,68 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     }
     // SAFETY: a handle just opened, ours alone.
     Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where reads side by side
+/// could cost more seeks than they save. `None` if the host can't tell. From upstream #3951
+/// (Dr.Jumbled; a reviewer's request: rotational drives keep reading one at a time).
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 /// A read through a handle opened for overlapped reads, waited for.
@@ -741,9 +824,9 @@ enum Room {
     Open,
     /// The queue is full: the command comes back for the slow path.
     Full(Command),
-    /// The queue was closed: the command is dropped (a status releases its
-    /// array, a read its file).
-    Closed,
+    /// The queue was closed: the command comes back to be dropped
+    /// ([`drop_unrun`]; a status releases its array, a read its file).
+    Closed(Command),
 }
 
 /// Pushes `command` if the queue has room, without the scheduler's lock: the
@@ -752,7 +835,7 @@ enum Room {
 fn try_enqueue(shared: &Unsubmitted, command: Command) -> Room {
     let mut commands = shared.lock();
     if shared.closed.load(Ordering::Acquire) {
-        return Room::Closed;
+        return Room::Closed(command);
     }
     // One slot stays free, as the console's count of empty slots says.
     if shared.in_flight.load(Ordering::Relaxed) + commands.len() + 1 >= shared.room() {
@@ -1208,15 +1291,19 @@ impl Lanes {
     /// Returns the queue's commands, to be dropped after the scheduler's
     /// lock is let go: dropping them takes the commands lock, which must
     /// never be taken here (the lock order on [`Unsubmitted`]).
-    fn closed(&mut self, id: u64) -> Option<Arc<Unsubmitted>> {
+    fn closed(&mut self, id: u64) -> Option<(Arc<Unsubmitted>, Vec<Destination>)> {
         let lane = self.lanes.get_mut(&id)?;
         lane.closed = true;
         // Nothing more is enqueued from here on.
         lane.unsubmitted.closed.store(true, Ordering::Release);
         let cleared = lane.reads.len();
         let mut ranges = ranges(&self.destinations);
-        for (_, r, _, _) in lane.reads.drain(..) {
+        // Mip reads dropped unrun: their transient buffers are let go by the
+        // caller, outside this lock ([`drop_unrun`], upstream #2231).
+        let mut dropped = Vec::new();
+        for (_, r, _, into) in lane.reads.drain(..) {
             ranges.remove(r.address_destination());
+            dropped.extend(into);
         }
         drop(ranges);
         lane.statuses.clear(); // releases their arrays (atomic counts, no lock)
@@ -1226,7 +1313,7 @@ impl Lanes {
             .in_flight
             .store(lane.running.len(), Ordering::Relaxed);
         self.pending = self.pending.saturating_sub(cleared);
-        Some(Arc::clone(&lane.unsubmitted))
+        Some((Arc::clone(&lane.unsubmitted), dropped))
     }
 }
 
@@ -1278,6 +1365,15 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
+/// A command dropped unrun: a mip read lets its transient buffer and open
+/// mip-change count go (`larp_gpu::mips::landed`, as failed). Called with no
+/// scheduler lock held. (Upstream #2231.)
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 ///
@@ -1289,7 +1385,7 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(shared) = lanes.closed(id) else {
+    let Some((shared, dropped)) = lanes.closed(id) else {
         return;
     };
     drop(lanes);
@@ -1306,7 +1402,12 @@ fn close_lane(id: u64) {
             }
         }
     }
-    drop(commands);
+    for command in commands {
+        drop_unrun(command);
+    }
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
     let mut lanes = scheduler.lock();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1482,6 +1583,7 @@ fn queue(this: QueueRef, command: Command) {
     // for the workers). Indexing before the push is what keeps a submit that
     // drains in between honest: it can only unindex a range that is there.
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     if let Some(dest) = dest {
@@ -1489,7 +1591,10 @@ fn queue(this: QueueRef, command: Command) {
     }
     let enqueued = match try_enqueue(shared, command) {
         Room::Open => true,
-        Room::Closed => false, // dropped (a status releases its array)
+        Room::Closed(command) => {
+            drop_unrun(command);
+            false
+        }
         Room::Full(command) => wait_for_room(scheduler, id, shared, command).is_some(),
     };
     if !enqueued {
@@ -1518,6 +1623,8 @@ fn wait_for_room(
         let drain = {
             let mut lanes = scheduler.lock();
             let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+                drop(lanes);
+                drop_unrun(command);
                 return None; // closed: dropped (a status releases its array)
             };
             // Read without the commands lock: `queued` is the list's length
@@ -1563,7 +1670,10 @@ fn wait_for_room(
         // Room, as of the check above: the fast path first.
         match try_enqueue(shared, command) {
             Room::Open => return Some(()),
-            Room::Closed => return None,
+            Room::Closed(command) => {
+                drop_unrun(command);
+                return None;
+            }
             Room::Full(returned) => command = returned,
         }
     }
@@ -1778,144 +1888,104 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
-}
-
-// ---------------------------------------------------------------- bandaid: LARP_INFLATE
-//
-// In a heavy scene the storage threads took about 47 ms of processor a frame, 57 % of it in zlib_rs's streaming
-// inflate. A request's zlib stream is inflated whole into a buffer of known size, which is the case libdeflate's
-// whole-buffer decompressor is made for. `LARP_INFLATE=libdeflate` (off by default: zlib_rs, as before) inflates with
-// libdeflate 1.27 (`larp_deflate`, built from its sources, its fast paths chosen at run time), one decompressor a
-// thread; `check` inflates with both, gives zlib_rs's bytes, and compares the results exactly (DEFLATE is exact: any
-// difference is an error, said). The same answers as before: the stream must end within the buffer (it may be
-// shorter); anything else is invalid data. Every 5 s a line says the MB inflated a second, the ms a second and the
-// MB/s of each path.
-
-/// `LARP_INFLATE`: 0 zlib_rs, 1 libdeflate, 2 check; read once.
-fn inflate_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let m = match std::env::var("LARP_INFLATE").as_deref().map(str::trim) {
-            Ok("libdeflate") => 1,
-            Ok("check") => 2,
-            _ => 0,
-        };
-        if m != 0 {
-            tracing::info!(mode = if m == 1 { "libdeflate" } else { "check" }, "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE)");
+    stats::timed(Phase::Inflate, || match inflate_backend() {
+        InflateBackend::ZlibRs => inflate_zlib_rs(source, out),
+        InflateBackend::Libdeflate => {
+            inflate_libdeflate(source, out).unwrap_or_else(|| inflate_zlib_rs(source, out))
         }
-        m
+        InflateBackend::Check => inflate_check(source, out),
     })
 }
 
-/// By path (zlib_rs, libdeflate): streams, bytes out, nanoseconds; the check's streams compared and differing.
-static INFLATED: [[std::sync::atomic::AtomicU64; 3]; 2] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
-static INFLATE_CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-fn inflate_timed(path: usize, f: impl FnOnce() -> Result<usize, HRESULT>) -> Result<usize, HRESULT> {
-    let began = std::time::Instant::now();
-    let r = f();
-    let c = &INFLATED[path];
-    c[0].fetch_add(1, Ordering::Relaxed);
-    c[1].fetch_add(*r.as_ref().unwrap_or(&0) as u64, Ordering::Relaxed);
-    c[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    r
+#[derive(Clone, Copy, Debug)]
+enum InflateBackend {
+    ZlibRs,
+    Libdeflate,
+    Check,
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    let r = match inflate_mode() {
-        0 => return inflate_zlib(source, out),
-        1 => inflate_timed(1, || inflate_libdeflate_into(source, out)),
-        _ => {
-            let r = inflate_timed(0, || inflate_zlib(source, out));
-            thread_local! {
-                static OTHER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+fn inflate_backend() -> InflateBackend {
+    static BACKEND: OnceLock<InflateBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let choice = std::env::var("LARP_INFLATE").ok();
+        let backend = match choice.as_deref().map(str::trim) {
+            None | Some("" | "zlib-rs") => InflateBackend::ZlibRs,
+            Some("libdeflate") => InflateBackend::Libdeflate,
+            Some("check") => InflateBackend::Check,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "dstorage: unknown LARP_INFLATE value; using zlib-rs"
+                );
+                InflateBackend::ZlibRs
             }
-            OTHER.with_borrow_mut(|other| {
-                other.clear();
-                other.resize(out.len(), 0);
-                let s = inflate_timed(1, || inflate_libdeflate_into(source, other));
-                INFLATE_CHECKED[0].fetch_add(1, Ordering::Relaxed);
-                let same = match (&r, &s) {
-                    (Ok(n), Ok(m)) => n == m && out[..*n] == other[..*m],
-                    (Err(_), Err(_)) => true,
-                    _ => false,
-                };
-                if !same && INFLATE_CHECKED[1].fetch_add(1, Ordering::Relaxed) < 8 {
-                    let first = match (&r, &s) {
-                        (Ok(n), Ok(m)) => out[..*n.min(m)].iter().zip(&other[..*n.min(m)]).position(|(a, b)| a != b),
-                        _ => None,
-                    };
-                    tracing::error!(
-                        source = source.len(),
-                        room = out.len(),
-                        zlib_rs = ?r,
-                        libdeflate = ?s,
-                        first_difference = ?first,
-                        "dstorage (LARP_INFLATE=check): libdeflate and zlib_rs inflate a stream differently (the first 8 said)"
-                    );
-                }
-            });
-            r
-        }
-    };
-    inflate_report();
-    r
-}
-
-/// libdeflate, one decompressor a thread: as [`inflate_zlib`] answers.
-fn inflate_libdeflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
-    }
-    D.with_borrow_mut(|d| {
-        if d.is_none() {
-            *d = larp_deflate::Decompressor::new();
-        }
-        let Some(d) = d.as_mut() else {
-            tracing::debug!("dstorage: libdeflate: no decompressor");
-            return Err(INVALID_DATA);
         };
-        d.zlib(source, out).map_err(|e| {
-            tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
-            INVALID_DATA
-        })
+        tracing::info!(?backend, "dstorage: zlib backend");
+        backend
     })
 }
 
-/// Every 5 s, with `LARP_INFLATE` set: each path's MB a second, ms a second, MB/s, and the check's counts.
-fn inflate_report() {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let Ok(mut last) = LAST.try_lock() else { return };
-    let now = std::time::Instant::now();
-    let then = *last.get_or_insert(now);
-    let secs = now.duration_since(then).as_secs_f64();
-    if secs < 5.0 {
-        return;
+// From dasidk/bandaid 1.0.7: retain one whole-buffer decompressor per worker.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
+    thread_local! {
+        static DECODER: Option<std::cell::RefCell<larp_deflate::Decompressor>> =
+            larp_deflate::Decompressor::new().map(std::cell::RefCell::new);
     }
-    *last = Some(now);
-    let c: [[f64; 3]; 2] = std::array::from_fn(|p| std::array::from_fn(|k| INFLATED[p][k].swap(0, Ordering::Relaxed) as f64));
-    let line = |p: usize| {
-        let [n, bytes, ns] = c[p];
-        format!(
-            "{:.0} streams, {:.1} MB a second, {:.1} ms a second, {:.0} MB/s",
-            n / secs,
-            bytes / 1e6 / secs,
-            ns / 1e6 / secs,
-            if ns > 0.0 { bytes / 1e6 / (ns / 1e9) } else { 0.0 }
-        )
-    };
-    tracing::info!(
-        "bandaid inflate (LARP_INFLATE): zlib_rs {}; libdeflate {}; compared since the start {}, differing {}",
-        line(0),
-        line(1),
-        INFLATE_CHECKED[0].load(Ordering::Relaxed),
-        INFLATE_CHECKED[1].load(Ordering::Relaxed),
-    );
+    DECODER.with(|decoder| {
+        let Some(decoder) = decoder else {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("dstorage: libdeflate unavailable; using zlib-rs");
+            }
+            return None;
+        };
+        Some(decoder.borrow_mut().zlib(source, out).map_err(|status| {
+            tracing::debug!(status, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        }))
+    })
 }
 
-fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// Keep the reference result and compare the alternate backend in scratch.
+fn inflate_check(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+    let reference = inflate_zlib_rs(source, out);
+    let mut scratch = Vec::new();
+    if scratch.try_reserve_exact(out.len()).is_err() {
+        tracing::warn!(
+            bytes = out.len(),
+            "dstorage: out of memory comparing zlib backends"
+        );
+        return reference;
+    }
+    scratch.resize(out.len(), 0);
+    if let Some(candidate) = inflate_libdeflate(source, &mut scratch) {
+        let different =
+            reference != candidate || reference.is_ok_and(|len| out[..len] != scratch[..len]);
+        if different {
+            let mismatches = MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if mismatches.is_power_of_two() {
+                tracing::warn!(
+                    mismatches,
+                    ?reference,
+                    ?candidate,
+                    input_bytes = source.len(),
+                    output_capacity = out.len(),
+                    "dstorage: zlib backends disagree"
+                );
+            }
+        }
+        let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if checked == 1 || checked.is_multiple_of(1024) {
+            let mismatches = MISMATCHES.load(Ordering::Relaxed);
+            tracing::info!(checked, mismatches, "dstorage: zlib backend comparison");
+        }
+    }
+    reference
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1957,6 +2027,71 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::{INVALID_DATA, inflate_check, inflate_libdeflate, inflate_zlib_rs};
+
+    const HELLO: &[u8] = &[
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0, 0x06, 0x2c, 0x02, 0x15,
+    ];
+    const EMPTY: &[u8] = &[0x78, 0x9c, 0x03, 0, 0, 0, 0, 0x01];
+
+    #[test]
+    fn zlib_backends_agree_on_stream_boundaries_and_errors() {
+        let with_trailer = [HELLO, &[0x55, 0xaa]].concat();
+        let mut bad_checksum = HELLO.to_vec();
+        *bad_checksum.last_mut().unwrap() ^= 1;
+        let cases = [
+            ("exact", HELLO, 5, Ok(b"hello".as_slice())),
+            ("short", HELLO, 8, Ok(b"hello".as_slice())),
+            (
+                "extra input",
+                with_trailer.as_slice(),
+                8,
+                Ok(b"hello".as_slice()),
+            ),
+            ("empty stream", EMPTY, 0, Ok(b"".as_slice())),
+            ("empty stream with space", EMPTY, 8, Ok(b"".as_slice())),
+            ("zero capacity", HELLO, 0, Err(INVALID_DATA)),
+            ("insufficient space", HELLO, 4, Err(INVALID_DATA)),
+            ("no input", &[][..], 8, Err(INVALID_DATA)),
+            ("bad header", &HELLO[1..], 8, Err(INVALID_DATA)),
+            ("truncated", &HELLO[..HELLO.len() - 1], 8, Err(INVALID_DATA)),
+            (
+                "bad checksum",
+                bad_checksum.as_slice(),
+                8,
+                Err(INVALID_DATA),
+            ),
+        ];
+
+        for (name, stream, capacity, expected) in cases {
+            let mut reference = vec![0xcc; capacity];
+            let mut candidate = reference.clone();
+            let mut checked = reference.clone();
+            let result = inflate_zlib_rs(stream, &mut reference);
+            assert_eq!(
+                result.map(|len| &reference[..len]),
+                expected,
+                "{name}: zlib-rs"
+            );
+
+            let result = inflate_libdeflate(stream, &mut candidate).expect("libdeflate available");
+            assert_eq!(
+                result.map(|len| &candidate[..len]),
+                expected,
+                "{name}: libdeflate"
+            );
+
+            let result = inflate_check(stream, &mut checked);
+            assert_eq!(result.map(|len| &checked[..len]), expected, "{name}: check");
+            if let Ok(len) = result {
+                assert_eq!(&checked[len..], &reference[len..], "{name}: output tail");
+            }
+        }
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2697,7 +2832,7 @@ mod queue_tests {
         read(&mut lanes, 0, 0, 16);
         submitted(&mut lanes, 0);
         assert_eq!(lanes.pending, 2);
-        let shared = lanes.closed(0).expect("a lane");
+        let (shared, _) = lanes.closed(0).expect("a lane");
         assert_eq!(lanes.pending, 1, "-cleared reads on close");
         assert!(
             shared.closed.load(Ordering::Acquire),
@@ -2985,5 +3120,126 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    /// A mip range's transient buffer, as the title's streaming asks for one
+    /// (upstream #2231's test helper).
+    /// One at a time for the tests that hand out a mip buffer (upstream #3216, Jeff Mitchell).
+    /// They ask `larp_gpu::mips` what lies at their buffer's address after it is freed, and that
+    /// table is the process's: run together, one test's new buffer can be given the address
+    /// another's has just left, which then reads as a buffer where the test expects the title's
+    /// own memory (4 of 300 runs failed before).
+    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Unset, a file is read side by side only on a drive known not to seek (upstream #3951);
+    /// `LARP_DSTORAGE_IO` wins on any drive.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        assert_eq!(Io::for_drive(None, Some(false)), Io::Handles);
+        assert_eq!(Io::for_drive(None, Some(true)), Io::One);
+        assert_eq!(Io::for_drive(None, None), Io::One);
+        for asked in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            for seeks in [Some(false), Some(true), None] {
+                assert_eq!(Io::for_drive(Some(asked), seeks), asked);
+            }
+        }
+    }
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
+            kind: larp_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = larp_gpu::mips::read_into(handle, 0, len);
+        larp_gpu::mips::issued(handle);
+        assert!(larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, len as usize), Destination::Buffer(_)));
+        (handle, ptr)
+    }
+
+    fn mip_read(ptr: *mut u8) -> Request {
+        Request {
+            options: MEMORY_SOURCE, destination: ptr.cast(), _page_offset: 0, destination_size: 64,
+            source: std::ptr::null(), offset: 0, source_size: 64, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+        }
+    }
+
+    /// Upstream #2231 on KittyGasm's scheduler: a mip read the title
+    /// enqueued but never submitted lands as failed when its queue closes,
+    /// and its transient buffer goes.
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _one = mip_buffers();
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        close(q);
+        assert!(!larp_gpu::mips::reads_pending(handle), "an unsubmitted mip read must land failed");
+        assert!(
+            matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "the transient mip buffer must go with the dropped read"
+        );
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    /// Upstream #2231: a submitted read no worker has started is handed back
+    /// by [`Lanes::closed`] (KittyGasm's lanes), for [`close_lane`] to land it
+    /// failed outside the scheduler's lock.
+    #[test]
+    fn closing_a_lane_hands_back_submitted_unstarted_mip_destinations() {
+        let _one = mip_buffers();
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        let scheduler = scheduler().unwrap();
+        let dropped = {
+            // Under the lock no worker can start the read between the
+            // submit and the close.
+            let mut lanes = scheduler.lock();
+            // SAFETY: the test holds its newly created queue until `release`.
+            let id = unsafe { (*q).state.id };
+            let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
+            let commands = take_commands(&shared);
+            lanes.submit(id, commands, false);
+            assert_eq!(lanes.lanes[&id].reads.len(), 1);
+            let (_, dropped) = lanes.closed(id).expect("the test's lane");
+            assert!(lanes.lanes[&id].reads.is_empty());
+            dropped
+        };
+        assert_eq!(dropped.len(), 1, "the unstarted mip read's destination is handed back");
+        for into in dropped {
+            larp_gpu::mips::landed(into, false);
+        }
+        assert!(!larp_gpu::mips::reads_pending(handle));
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title));
+        close(q);
+        larp_gpu::mips::release(handle);
+        release(q);
+    }
+
+    /// Upstream #2231: a read enqueued on a queue already closed is dropped
+    /// at once, and a mip read among them lands failed.
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _one = mip_buffers();
+        let q = queue_for_test();
+        close(q);
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &mip_read(ptr));
+        assert!(!larp_gpu::mips::reads_pending(handle), "a read on a closed queue must land failed");
+        assert!(matches!(larp_gpu::mips::destination(ptr as usize, 64), Destination::Title));
+        larp_gpu::mips::release(handle);
+        release(q);
     }
 }

@@ -728,6 +728,10 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        // Programs named in `heap_nonuniform_programs` (RDNA 2: a compute program whose lanes
+        // hold different indices without the mark, larp-amd #13) have every non-constant index
+        // marked (iceboerg00/larp-amd `39da78c4`).
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the

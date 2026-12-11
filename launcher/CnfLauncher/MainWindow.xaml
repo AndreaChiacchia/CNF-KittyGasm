@@ -294,6 +294,9 @@
                                             <ComboBox x:Name="FrameGenBox" Style="{StaticResource DarkComboBox}" SelectionChanged="FrameGenBox_SelectionChanged">
                                                 <ComboBoxItem Tag="off" Content="Off (Native Frames)"/>
                                                 <ComboBoxItem Tag="fsr2x" Content="AMD FSR 2x Frame Gen"/>
+                                                <ComboBoxItem Tag="xess2x" Content="Intel XeSS 2x Frame Gen"/>
+                                                <ComboBoxItem Tag="xess3x" Content="Intel XeSS 3x Frame Gen (Test)"/>
+                                                <ComboBoxItem Tag="xess4x" Content="Intel XeSS 4x Frame Gen (Test)"/>
                                             </ComboBox>
                                         </StackPanel>
 
@@ -427,23 +430,36 @@
                                             Click="PlayButton_Click"/>
 
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <!-- Compact icon buttons (Windows' own icon font); each says what it does on hover. -->
                                         <Button x:Name="UpdateButton"
-                                                Content="↻ Update"
+                                                Content="↻"
                                                 Style="{StaticResource SecondaryButton}"
-                                                Padding="10,9"
-                                                Margin="0,0,5,0"
+                                                MinWidth="36"
+                                                Padding="8,9"
+                                                Margin="0,0,4,0"
                                                 ToolTip="Check GitHub for CNF-KittyGasm updates"
                                                 Click="UpdateButton_Click"/>
                                         <Button x:Name="BugButton"
-                                                Content="Bug"
+                                                Content="&#xEBE8;"
+                                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                 Style="{StaticResource SecondaryButton}"
-                                                Padding="9,9"
-                                                Margin="0,0,5,0"
-                                                ToolTip="Package redacted logs (larp zip-logs) and open a pre-filled GitHub bug report"
+                                                Width="36"
+                                                Padding="0,9"
+                                                Margin="0,0,4,0"
+                                                ToolTip="Report a bug: packages redacted logs (larp zip-logs) and opens a pre-filled GitHub bug report"
                                                 Click="BugButton_Click"/>
-                                        <Button Content="Log" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenLog_Click"/>
-                                        <Button Content="INI" Style="{StaticResource SecondaryButton}" Padding="9,9" Margin="0,0,5,0" Click="OpenSettings_Click"/>
-                                        <Button Content="Quit" Style="{StaticResource SecondaryButton}" Padding="9,9" Click="Close_Click"/>
+                                        <Button x:Name="ClearCacheButton"
+                                                Content="&#xE74D;"
+                                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Width="36"
+                                                Padding="0,9"
+                                                Margin="0,0,4,0"
+                                                ToolTip="Clear the shader cache (troubleshooting only: the next start translates every shader again, about 8 minutes). Old translations are already removed automatically."
+                                                Click="ClearCacheButton_Click"/>
+                                        <Button Content="&#xE7C3;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Style="{StaticResource SecondaryButton}" Width="36" Padding="0,9" Margin="0,0,4,0" ToolTip="Open the game's log" Click="OpenLog_Click"/>
+                                        <Button Content="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Style="{StaticResource SecondaryButton}" Width="36" Padding="0,9" Margin="0,0,4,0" ToolTip="Open settings.ini" Click="OpenSettings_Click"/>
+                                        <Button x:Name="QuitButton" Content="&#xE8BB;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Style="{StaticResource SecondaryButton}" Width="36" Padding="0,9" ToolTip="Quit the launcher" Click="QuitButton_Click"/>
                                     </StackPanel>
                                 </Grid>
                             </Grid>

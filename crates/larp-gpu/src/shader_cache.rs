@@ -15,11 +15,13 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -27,6 +29,13 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// The entries of a program's translation and of its quad mask variant: the converters' names.
+const SHADER_ENTRY: &str = "shader.dxil";
+const QUAD_ENTRY: &str = "shader-quad-mask.dxil";
+/// The converters' version, part of every key. Version 1 did not distinguish translations
+/// made for 32-lane hosts.
+const VERSION: u32 = 2;
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -44,11 +53,11 @@ pub(crate) fn counts() -> (u64, u64) {
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::SOURCES`, their code without comments, doc comments and
-/// tests: the rules by hash are not among them, each program's key takes
-/// its own, [`cached`]), of this file's code likewise (the entries'
-/// encoding, `LARP_SHADER_CACHE_SOURCE` from `build.rs`), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// (`larp_shader::SOURCES`: the code of the core sources `larp_shader::sources` names, without
+/// comments, doc comments and tests; the rules by hash and the scoped subsystems are not among
+/// them, each program's key takes what of them applies to it, [`cached`]), of this file's code
+/// likewise (the entries' encoding, `LARP_SHADER_CACHE_SOURCE` from `build.rs`),
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
@@ -66,7 +75,6 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -79,14 +87,22 @@ fn build() -> &'static [u8; 32] {
         // for them then), whether AMD BVH atomic fences are active, and the
         // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
         // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says.
+        // the environment says. And the NVIDIA float forms (`LARP_HOST_FLOAT`),
+        // which are 0 on any other host.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And the programs whose heap indices are marked non-uniform: their default list
+        // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
+        for program in larp_shader::emit::heap_nonuniform_programs() {
+            hash.update(&program.to_le_bytes());
+        }
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -123,7 +139,7 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, SHADER_ENTRY, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -131,7 +147,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, QUAD_ENTRY, translate)
 }
 
 fn translation(
@@ -297,8 +313,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -311,6 +326,47 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
+
+/// What an entry's key is made of ([`KEYED`] bytes, then the container): the one making of it,
+/// for the lookup ([`cached`]) and for the prune's list of live entries ([`entry_key`]) alike.
+fn key_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    input
+}
+
+/// A converter that only names an entry: its key, as [`Translate`] of the same name makes it.
+struct KeyOf(&'static str);
+
+impl Converter for KeyOf {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn version(&self) -> u32 {
+        VERSION
+    }
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("only names an entry")
+    }
+}
+
+/// The key of the entry `id` ([`SHADER_ENTRY`], [`QUAD_ENTRY`]) of `container` as [`cached`]
+/// looks it up with these parts.
+fn entry_key(id: &'static str, build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> CacheKey {
+    CacheKey::new(&KeyOf(id), &key_input(build, wave32, diagnostics, rules, container))
+}
+
+/// The keys of the entries found in the cache this run ([`cached`]): live, whatever the list
+/// of the title's creations says ([`prune_stale`]).
+static FOUND: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
+
+fn note_found(key: &CacheKey) {
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(*key.as_bytes());
+}
+
+fn found(key: &[u8; 32]) -> bool {
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(key))
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -329,8 +385,7 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let input = key_input(build, wave32, diagnostics, rules, container);
     let converter = Translate {
         id,
         translate,
@@ -348,6 +403,7 @@ fn cached(
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
+                note_found(&CacheKey::new(&converter, &input));
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
@@ -359,6 +415,110 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Days an entry that no run asks for (above all, one of an older build's translator) is left
+/// unwritten before it goes, when `LARP_SHADER_CACHE_PRUNE` says none ([`prune_days`]).
+const PRUNE_DAYS_DEFAULT: u64 = 2;
+
+/// The wait after the preload before the prune starts: the title loads its world then.
+const PRUNE_AFTER: Duration = Duration::from_secs(180);
+
+/// Fewer containers than this in the list of the title's creations and the prune does not
+/// run: the game creates some 19,500, and a list cut short must not cost the entries it lacks.
+const PRUNE_LISTED_AT_LEAST: usize = 1000;
+
+/// `LARP_SHADER_CACHE_PRUNE`: `0` / `off` / `false` / `no` keep every entry (`None`); a
+/// number of days (1 or more) is how long an entry no run asks for is left unwritten before
+/// it goes; unset, empty or anything else: [`PRUNE_DAYS_DEFAULT`].
+fn prune_days(value: Option<&str>) -> Option<u64> {
+    let value = value.map(str::trim).unwrap_or_default();
+    if matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return None;
+    }
+    Some(value.parse::<u64>().ok().filter(|&days| days > 0).unwrap_or(PRUNE_DAYS_DEFAULT))
+}
+
+/// The key of the entry `id` of `container` for this run's translator, host and screen
+/// effects: the key [`translation`] looks it up by.
+fn live_key(id: &'static str, build: &[u8; 32], wave32: bool, container: &[u8]) -> [u8; 32] {
+    let rules = postfx_key(larp_shader::emit::rules_for(container), postfx_strips(container));
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    *entry_key(id, build, wave32, diagnostics, &rules, container).as_bytes()
+}
+
+/// Removes, in the background, the translations no run asks for: every key of an older
+/// build's translator (each update that changes the translator leaves a whole set, some
+/// 19,500 entries and 0.9 GB), of other settings, of programs gone. Called once every
+/// program the title has created is made (`super::pipeline::make`). Live are the entries of
+/// every container in the list of the title's creations (`created-shaders.bin`), as this
+/// run's translator keys them, a program's translation and its quad mask variant alike, and
+/// every entry found this run; of the others, those left unwritten for
+/// `LARP_SHADER_CACHE_PRUNE` days ([`prune_days`]) go. An entry a run of another build or
+/// setting used within those days stays for that run, and one removed that is asked for
+/// after all is only translated again.
+///
+/// The walk starts [`PRUNE_AFTER`] later, on a thread in Windows' background mode (lowest
+/// CPU and disk priority), and says what it removed.
+pub(crate) fn prune_stale() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(cache) = CACHE.get().cloned() else { return };
+    let Some(days) = prune_days(std::env::var("LARP_SHADER_CACHE_PRUNE").ok().as_deref()) else {
+        tracing::info!("shader cache: entries of other builds are kept (LARP_SHADER_CACHE_PRUNE=0)");
+        return;
+    };
+    let spawned = std::thread::Builder::new().name("larp-shader-cache-prune".into()).spawn(move || {
+        std::thread::sleep(PRUNE_AFTER);
+        // SAFETY: the calling thread's own pseudo handle; background mode only lowers its priorities.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+        let began = Instant::now();
+        let build = *build();
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        let mut live = HashSet::new();
+        let listed = super::pipeline::created::each_saved_container(|container| {
+            for id in [SHADER_ENTRY, QUAD_ENTRY] {
+                live.insert(live_key(id, &build, wave32, container));
+            }
+        });
+        let listed = match listed {
+            Some(n) if n >= PRUNE_LISTED_AT_LEAST => n,
+            other => {
+                tracing::info!(
+                    listed = other,
+                    "shader cache: no entry removed, the list of the title's creations is missing or short"
+                );
+                return;
+            }
+        };
+        // However many days are asked: before the epoch, nothing is old enough.
+        let written_before = SystemTime::now()
+            .checked_sub(Duration::from_secs(days.saturating_mul(24 * 60 * 60)))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let done = cache.prune(|key| live.contains(key) || found(key), written_before, || false);
+        let mb = |bytes: u64| bytes / (1 << 20);
+        tracing::info!(
+            removed = done.removed,
+            removed_mb = mb(done.removed_bytes),
+            kept = done.kept,
+            kept_mb = mb(done.kept_bytes),
+            not_removed = done.failed,
+            live_on_disk = done.live,
+            listed,
+            days,
+            secs = format_args!("{:.1}", began.elapsed().as_secs_f64()),
+            "shader cache: entries no run asks for removed (other builds, settings or programs; \
+             LARP_SHADER_CACHE_PRUNE=0 keeps them)"
+        );
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "shader cache: the prune's thread did not start, every entry is kept");
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -657,4 +817,142 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn the_prune_switch_reads_off_or_a_number_of_days() {
+    for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+        assert_eq!(prune_days(Some(off)), None, "{off:?}");
+    }
+    assert_eq!(prune_days(None), Some(PRUNE_DAYS_DEFAULT));
+    assert_eq!(prune_days(Some("")), Some(PRUNE_DAYS_DEFAULT));
+    assert_eq!(prune_days(Some("on")), Some(PRUNE_DAYS_DEFAULT));
+    assert_eq!(prune_days(Some("7")), Some(7));
+    assert_eq!(prune_days(Some(" 30 ")), Some(30));
+    assert_eq!(prune_days(Some("-3")), Some(PRUNE_DAYS_DEFAULT));
+}
+
+#[cfg(test)]
+#[test]
+fn the_prunes_key_names_the_entry_a_lookup_writes_and_keeps_it() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-prune-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open prune cache");
+    let stub = || HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let build_digest = [0x5Au8; 32];
+    let rules = [0x11u8; 32];
+    let (live, stale): (&[u8], &[u8]) = (b"container still listed", b"container of an older build");
+    for (container, wave32) in [(live, true), (stale, false)] {
+        cached(&cache, SHADER_ENTRY, &build_digest, wave32, false, &rules, container, |_| Ok(stub())).expect("lookup");
+    }
+    let key = entry_key(SHADER_ENTRY, &build_digest, true, false, &rules, live);
+    assert!(cache.path_for(&key).is_file(), "the prune's key names the file the lookup wrote");
+    let quad = entry_key(QUAD_ENTRY, &build_digest, true, false, &rules, live);
+    assert_ne!(quad, key, "the quad mask variant is an entry of its own");
+    assert!(!cache.path_for(&quad).exists());
+
+    // A second lookup is a hit and counts the entry as found this run.
+    cached(&cache, SHADER_ENTRY, &build_digest, true, false, &rules, live, |_| panic!("was cached")).expect("hit");
+    assert!(found(key.as_bytes()));
+
+    // Everything counts as old here: only the live entry stays.
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let done = cache.prune(|k| k == key.as_bytes(), later, || false);
+    assert_eq!((done.removed, done.kept), (1, 1));
+    assert!(cache.path_for(&key).is_file());
+    let stale_key = entry_key(SHADER_ENTRY, &build_digest, false, false, &rules, stale);
+    assert!(!cache.path_for(&stale_key).exists());
+    std::fs::remove_dir_all(dir).expect("remove test prune cache");
 }
