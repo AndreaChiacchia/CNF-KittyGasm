@@ -487,13 +487,6 @@ public partial class MainWindow : Window
         return SelectedTag(FrameGenBox) switch { "xess2x" => "2", "xess3x" => "3", "xess4x" => "4", _ => "0" };
     }
 
-    /// <summary>Intel's XeSS frame generation files the game loads from bin\xess that are not there.</summary>
-    private List<string> XessMissing()
-    {
-        var dir = Path.Combine(CnfRoot, "bin", "xess");
-        return new[] { "libxess_fg.dll", "libxell.dll" }.Where(f => !File.Exists(Path.Combine(dir, f))).ToList();
-    }
-
     /// <summary>Whether the picked settings use AMD FSR (an FSR 4 upscaler mode or FSR frame generation).</summary>
     private bool FsrWanted()
     {
@@ -510,15 +503,16 @@ public partial class MainWindow : Window
         // (Not over a crash message: the Bug hint after a crash stays readable.)
         var show = _fsrDownloading
             || (!_running && _lastCrashExitCode == null && FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0);
-        // Intel XeSS frame generation picked without Intel's files: said the same way, with no download.
-        var xessMissing = !show && !_running && _lastCrashExitCode == null && XessMultiplier() != "0" && XessMissing().Count > 0;
+        // Intel XeSS frame generation picked without Intel's files: said the same way, with Intel's download.
+        var xessMissing = !show && XessWantedAndMissing();
         FsrNotice.Visibility = show || xessMissing ? Visibility.Visible : Visibility.Collapsed;
         StatusText.Visibility = show || xessMissing ? Visibility.Collapsed : Visibility.Visible;
-        FsrDownloadButton.Visibility = xessMissing ? Visibility.Collapsed : Visibility.Visible;
-        if (xessMissing)
+        if (xessMissing && !_fsrDownloading)
         {
             FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
-            FsrNoticeText.Text = "⚠ Intel XeSS isn't installed — put libxess_fg.dll and libxell.dll in bin\\xess. Until then the game runs without frame generation.";
+            FsrNoticeText.Text = "⚠ Intel XeSS isn't installed — no frame generation until it is.";
+            FsrDownloadButton.Content = $"⬇ Get Intel XeSS ({XessLibraries.DownloadSize})";
+            FsrDownloadButton.IsEnabled = true;
         }
         else if (show && !_fsrDownloading)
         {
@@ -529,7 +523,56 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void FsrDownloadButton_Click(object sender, RoutedEventArgs e) => await DownloadFsrAsync();
+    private async void FsrDownloadButton_Click(object sender, RoutedEventArgs e)
+    {
+        // One notice for both: AMD's files first when they are wanted and missing, then Intel's.
+        if (FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0) await DownloadFsrAsync();
+        else if (XessWantedAndMissing()) await DownloadXessAsync();
+    }
+
+    /// <summary>Whether Intel XeSS frame generation is picked and its files are not in bin\xess.</summary>
+    private bool XessWantedAndMissing()
+        => !_running && _lastCrashExitCode == null && XessMultiplier() != "0" && XessLibraries.Missing(CnfRoot).Count > 0;
+
+    /// <summary>Downloads Intel's XeSS frame generation files into bin\xess. True once both are there and verified.</summary>
+    private async Task<bool> DownloadXessAsync()
+    {
+        if (_fsrDownloading) return false;
+        _fsrDownloading = true;
+        PlayButton.IsEnabled = false;
+        FsrDownloadButton.IsEnabled = false;
+        FsrNotice.Visibility = Visibility.Visible;
+        StatusText.Visibility = Visibility.Collapsed;
+        FsrNoticeText.Foreground = (Brush)FindResource("TextMuted");
+        FsrNoticeText.Text = "Downloading Intel XeSS from Intel's GitHub… 0%";
+        try
+        {
+            var progress = new Progress<int>(p => FsrNoticeText.Text = $"Downloading Intel XeSS from Intel's GitHub… {p}%");
+            await XessLibraries.DownloadMissingAsync(CnfRoot, progress);
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            StatusText.Foreground = (Brush)FindResource("AccentGreen");
+            StatusText.Text = "✓ Intel XeSS installed (SDK 3.0.2 frame generation) — checked against Intel's files.";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _fsrDownloading = false;
+            RefreshFsrNotice();
+            FsrNotice.Visibility = Visibility.Visible;
+            StatusText.Visibility = Visibility.Collapsed;
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FB7185"));
+            FsrNoticeText.Text = "✕ Intel XeSS download failed: " + ex.Message.Split('\n')[0];
+            FsrDownloadButton.Content = "↻ Try again";
+            FsrDownloadButton.IsEnabled = true;
+            return false;
+        }
+        finally
+        {
+            _fsrDownloading = false;
+            if (!_running) RefreshGameStatus();
+        }
+    }
 
     /// <summary>Downloads AMD's FSR files into bin\fsr. True once all of them are there and verified.</summary>
     private async Task<bool> DownloadFsrAsync()
@@ -1211,7 +1254,7 @@ public partial class MainWindow : Window
             UpdateButton.IsEnabled = false;
             if (!silent)
             {
-                UpdateButton.Content = "Checking…";
+                UpdateButton.Content = "…";
                 StatusText.Foreground = (Brush)FindResource("TextMuted");
                 StatusText.Text = "Checking GitHub for the latest CNF-KittyGasm release…";
             }
@@ -1222,7 +1265,7 @@ public partial class MainWindow : Window
                 _availableUpdate = null;
                 UpdateBadge.Visibility = Visibility.Collapsed;
                 UpdateButton.Style = (Style)FindResource("SecondaryButton");
-                UpdateButton.Content = "↻ Update";
+                UpdateButton.Content = "↻";
                 UpdateButton.ToolTip = $"Last check failed ({result.Error}). Click to retry.";
                 if (!silent)
                 {
@@ -1251,7 +1294,7 @@ public partial class MainWindow : Window
                 var currentVer = Updater.FormatVersion(result.CurrentVersion);
                 UpdateBadge.Visibility = Visibility.Collapsed;
                 UpdateButton.Style = (Style)FindResource("SecondaryButton");
-                UpdateButton.Content = "↻ Update";
+                UpdateButton.Content = "↻";
                 UpdateButton.ToolTip = $"Up to date ({currentVer}). Click to check GitHub again.";
                 if (!silent)
                 {
@@ -1315,7 +1358,7 @@ public partial class MainWindow : Window
         _updating = true;
         PlayButton.IsEnabled = false;
         UpdateButton.IsEnabled = false;
-        UpdateButton.Content = "Updating…";
+        UpdateButton.Content = "…";
 
         try
         {
