@@ -780,6 +780,7 @@ public partial class MainWindow : Window
 
         _running = true;
         _lastCrashExitCode = null;
+        QuitButton.ToolTip = "Close the game";
         PlayButton.IsEnabled = false;
         UpdateButton.IsEnabled = false;
         BugButton.IsEnabled = false;
@@ -863,6 +864,8 @@ public partial class MainWindow : Window
         finally
         {
             _running = false;
+            QuitButton.ToolTip = "Quit the launcher";
+            QuitButton.IsEnabled = true;
             _lastCrashExitCode = crashCode;
             PlayButton.Content = "▶   Play GTA VI";
             LoadFromDisk();
@@ -1396,6 +1399,53 @@ public partial class MainWindow : Window
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// The bottom ✕: closes the game while it runs (the launcher comes back as it does after any game), else quits
+    /// the launcher. The game is asked to close as its window's ✕ would; one still running 20 s later is ended.
+    /// </summary>
+    private async void QuitButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_running)
+        {
+            Close();
+            return;
+        }
+        var answer = MessageBox.Show(this, "Close GTA VI? Progress since the last save is lost.",
+            "CNF-KittyGasm", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+        if (answer != MessageBoxResult.OK) return;
+        QuitButton.IsEnabled = false;
+        StatusText.Foreground = (Brush)FindResource("TextMuted");
+        StatusText.Text = "Closing the game…";
+        var games = GameProcesses();
+        foreach (var p in games)
+        {
+            try { p.CloseMainWindow(); } catch { }
+        }
+        var until = DateTime.Now.AddSeconds(20);
+        while (DateTime.Now < until && games.Any(p => { try { return !p.HasExited; } catch { return false; } }))
+            await Task.Delay(500);
+        foreach (var p in games)
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            p.Dispose();
+        }
+    }
+
+    /// <summary>The running larp.exe processes of this install (bin\larp.exe here, not another copy's).</summary>
+    private List<Process> GameProcesses()
+    {
+        var ours = Path.GetFullPath(Path.Combine(CnfRoot, "bin", "larp.exe"));
+        var found = new List<Process>();
+        foreach (var p in Process.GetProcessesByName("larp"))
+        {
+            string? path = null;
+            try { path = p.MainModule?.FileName; } catch { }
+            if (path != null && string.Equals(Path.GetFullPath(path), ours, StringComparison.OrdinalIgnoreCase)) found.Add(p);
+            else p.Dispose();
+        }
+        return found;
+    }
 
     // --- Helpers ---
 
