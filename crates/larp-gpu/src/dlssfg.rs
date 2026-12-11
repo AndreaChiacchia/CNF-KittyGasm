@@ -278,6 +278,18 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // Intel's swap chain generates in this run (`crate::xefg`, picked in the launcher before the start): these
+    // entries count in a run without it.
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((version, shown)) => format!(
+                "Intel XeSS {version} {shown}x generates (picked in the launcher); these entries count in a run without it."
+            ),
+            None => "Intel XeSS frame generation is on (picked in the launcher), waiting for the upscaler's frames; \
+                     these entries count in a run without it."
+                .to_owned(),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -826,6 +838,44 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame presented next: our copies of its depth and motion
+/// vectors, the part of the motion vectors in use and their scale, the jitter, a reset, the kinds of depth and
+/// motion vectors, and the camera as world-to-view and view-to-clip matrices (row vectors, row-major) when the
+/// title's record is its camera.
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the frame last submitted, taken. Our copies rest in [`XEFG_INPUT_STATE`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i.camera.as_ref().and_then(|c| View::of(c, &i)).map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -966,7 +1016,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // XeSS frame generation (`crate::xefg`) takes them at the present too.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2118,6 +2169,10 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.

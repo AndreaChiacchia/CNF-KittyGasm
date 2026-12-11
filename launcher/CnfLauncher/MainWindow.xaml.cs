@@ -287,6 +287,9 @@ public partial class MainWindow : Window
 
             var fg = Get(s, "frame_generation", "off").ToLowerInvariant();
             SelectTag(FrameGenBox, fg == "2x" ? "fsr2x" : "off", "off");
+            // Intel XeSS frame generation is a launch.ps1 setting (LARP_XESS_FG): its swap chain is made at the start.
+            var xessFg = ReadPsEnv(launchText, "LARP_XESS_FG") ?? "0";
+            if (xessFg is "2" or "3" or "4") SelectTag(FrameGenBox, "xess" + xessFg + "x", "off");
             UpdateFrameGenEnabled();
 
             var exp = Get(s, "exposure", "default");
@@ -476,6 +479,21 @@ public partial class MainWindow : Window
 
     private bool _fsrDownloading;
 
+    /// <summary>The Intel XeSS frame generation multiplier picked ("2" to "4"), or "0" when it is not.</summary>
+    private string XessMultiplier()
+    {
+        if (UpscalerBox == null || FrameGenBox == null) return "0";
+        if (SelectedTag(UpscalerBox).StartsWith("off:", StringComparison.OrdinalIgnoreCase)) return "0";
+        return SelectedTag(FrameGenBox) switch { "xess2x" => "2", "xess3x" => "3", "xess4x" => "4", _ => "0" };
+    }
+
+    /// <summary>Intel's XeSS frame generation files the game loads from bin\xess that are not there.</summary>
+    private List<string> XessMissing()
+    {
+        var dir = Path.Combine(CnfRoot, "bin", "xess");
+        return new[] { "libxess_fg.dll", "libxell.dll" }.Where(f => !File.Exists(Path.Combine(dir, f))).ToList();
+    }
+
     /// <summary>Whether the picked settings use AMD FSR (an FSR 4 upscaler mode or FSR frame generation).</summary>
     private bool FsrWanted()
     {
@@ -492,9 +510,17 @@ public partial class MainWindow : Window
         // (Not over a crash message: the Bug hint after a crash stays readable.)
         var show = _fsrDownloading
             || (!_running && _lastCrashExitCode == null && FsrWanted() && FsrLibraries.Missing(CnfRoot).Count > 0);
-        FsrNotice.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        StatusText.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
-        if (show && !_fsrDownloading)
+        // Intel XeSS frame generation picked without Intel's files: said the same way, with no download.
+        var xessMissing = !show && !_running && _lastCrashExitCode == null && XessMultiplier() != "0" && XessMissing().Count > 0;
+        FsrNotice.Visibility = show || xessMissing ? Visibility.Visible : Visibility.Collapsed;
+        StatusText.Visibility = show || xessMissing ? Visibility.Collapsed : Visibility.Visible;
+        FsrDownloadButton.Visibility = xessMissing ? Visibility.Collapsed : Visibility.Visible;
+        if (xessMissing)
+        {
+            FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
+            FsrNoticeText.Text = "⚠ Intel XeSS isn't installed — put libxess_fg.dll and libxell.dll in bin\\xess. Until then the game runs without frame generation.";
+        }
+        else if (show && !_fsrDownloading)
         {
             FsrNoticeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDE047"));
             FsrNoticeText.Text = "⚠ AMD FSR isn't installed — the game will use its own upscaler.";
@@ -574,6 +600,7 @@ public partial class MainWindow : Window
             text = SetPsEnv(text, "LARP_DSTORAGE_WORKERS", dsWorkers);
             text = SetPsEnv(text, "LARP_DSTORAGE_PRIORITY", dsPrio);
             text = SetPsEnv(text, "LARP_ANTILAG2", SelectedTag(AntiLagBox) == "1" ? "1" : "0");
+            text = SetPsEnv(text, "LARP_XESS_FG", XessMultiplier());
             // While the pipeline cache is cold, let the compile workers use every core; once it is warm,
             // keep them on the E-cores of hybrid Intel CPUs so the P-cores stay free for the game.
             text = SetPsEnv(text, "LARP_WORKER_PLACEMENT", IsPipelineCacheCold(out _) ? "off" : "on");

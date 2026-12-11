@@ -142,6 +142,13 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
+    // Intel's swap chain (`crate::xefg`) presents the generated frames itself, as Streamline's does.
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((_, shown)) => (shown, "XeSS", false, true),
+            None => (0, "", false, true),
+        };
+    }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,

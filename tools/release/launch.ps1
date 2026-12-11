@@ -34,6 +34,10 @@ if ($opt['resolution'] -ne 'default') { $env:LARP_RESOLUTION = $opt['resolution'
 # where the program looks for it by itself.
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+# Intel XeSS frame generation (the launcher's Frame Generation box): 2 to 4, 0 off. Intel's libxess_fg.dll and
+# libxell.dll go in bin\xess; cards other than Intel's get 2x.
+$env:LARP_XESS_PATH = Join-Path $bin 'xess'
+$env:LARP_XESS_FG = '0'
 $env:LARP_ANTILAG2 = '0'
 $env:LARP_DSTORAGE_PRIORITY = '-1'
 $env:LARP_DSTORAGE_WORKERS = 'auto'
